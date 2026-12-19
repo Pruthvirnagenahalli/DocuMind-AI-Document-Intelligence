@@ -1,0 +1,5 @@
+DocuMind is an AI-powered Document Intelligence System.
+
+It can read PDF, DOCX and TXT documents.
+
+It will extract text, generate summaries and answer questions using AI.
