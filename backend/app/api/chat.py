@@ -1,20 +1,237 @@
 from datetime import datetime, timezone
+from functools import partial
+import logging
 from uuid import UUID
 
+import anyio
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from backend.app.core.config import get_settings
 from backend.app.database.session import get_db
 from backend.app.models import ChatMessage, ChatSession, Document
 from backend.app.schemas.chat import (
+    AskRequest,
+    AskResponse,
     ChatMessageCreate,
     ChatMessageResponse,
     ChatSessionCreate,
     ChatSessionResponse,
+    CitationItem,
+)
+from backend.app.services.embedding_service import (
+    EmbeddingBackend,
+    EmbeddingError,
+    get_embedding_service,
+)
+from backend.app.services.llm_service import (
+    LLMBackend,
+    LLMError,
+    LLMModelNotFoundError,
+    LLMTimeoutError,
+    LLMUnavailableError,
+    get_llm_service,
+)
+from backend.app.services.rag_service import (
+    INSUFFICIENT_CONTEXT_ANSWER,
+    generate_grounded_answer,
+    hydrate_context_from_db,
+    search_vector_hits,
+)
+from backend.app.services.vector_store import (
+    ChromaVectorStore,
+    VectorStoreError,
+    get_vector_store,
 )
 
+logger = logging.getLogger(__name__)
+
 router = APIRouter()
+
+
+def _load_recent_history(
+    db: Session,
+    session_id: UUID,
+    limit: int,
+) -> list[dict[str, str]]:
+    if limit <= 0:
+        return []
+
+    recent = list(
+        db.scalars(
+            select(ChatMessage)
+            .where(ChatMessage.session_id == session_id)
+            .order_by(ChatMessage.created_at.desc(), ChatMessage.id.desc())
+            .limit(limit)
+        ).all()
+    )
+    recent.reverse()
+    return [{"role": msg.role, "content": msg.content} for msg in recent]
+
+
+async def execute_rag_ask(
+    *,
+    question: str,
+    session_id: UUID | None,
+    document_id: UUID | None,
+    page_number: int | None,
+    top_k: int | None,
+    db: Session,
+    embedding_service: EmbeddingBackend,
+    vector_store: ChromaVectorStore,
+    llm_service: LLMBackend,
+) -> AskResponse:
+    """
+    Shared RAG orchestration helper for `/api/chat/ask` and
+    `/api/documents/{document_id}/ask`.
+
+    Keeps all SQLAlchemy Session operations strictly on the request thread.
+    """
+    cleaned_question = question.strip()
+    if not cleaned_question:
+        raise HTTPException(status_code=400, detail="Question must not be empty.")
+
+    settings = get_settings()
+    resolved_top_k = top_k or settings.rag_top_k
+
+    # Validate explicit document scope
+    if document_id is not None and db.get(Document, document_id) is None:
+        raise HTTPException(status_code=404, detail="Document not found.")
+
+    # Resolve or validate existing chat session
+    chat_session: ChatSession | None = None
+    history_messages: list[dict[str, str]] = []
+    if session_id is not None:
+        chat_session = db.get(ChatSession, session_id)
+        if chat_session is None:
+            raise HTTPException(status_code=404, detail="Chat session not found.")
+        if document_id is None and chat_session.document_id is not None:
+            document_id = chat_session.document_id
+        history_messages = _load_recent_history(
+            db,
+            chat_session.id,
+            settings.rag_max_history_messages,
+        )
+
+    # Step 1: Retrieve candidate chunks off the event loop (no DB access)
+    try:
+        hits = await anyio.to_thread.run_sync(
+            partial(
+                search_vector_hits,
+                cleaned_question,
+                embedding_service,
+                vector_store,
+                top_k=resolved_top_k,
+                document_id=document_id,
+                page_number=page_number,
+            )
+        )
+    except (EmbeddingError, VectorStoreError) as error:
+        logger.exception("RAG retrieval failed.")
+        raise HTTPException(status_code=503, detail=str(error))
+
+    # Step 2: Hydrate & verify chunks from PostgreSQL (request thread only)
+    retrieved = hydrate_context_from_db(
+        db,
+        hits,
+        max_context_chars=settings.rag_max_context_chars,
+        min_score=settings.rag_min_score,
+    )
+
+    # Step 3: Short-circuit empty retrieval without calling Ollama
+    if not retrieved.citations:
+        answer = INSUFFICIENT_CONTEXT_ANSWER
+        citations_data: list[dict] = []
+        used_llm = False
+        insufficient_context = True
+        model_name: str | None = None
+    else:
+        # Step 4: Generate grounded answer off the event loop (no DB access)
+        try:
+            answer = await anyio.to_thread.run_sync(
+                generate_grounded_answer,
+                cleaned_question,
+                retrieved.context_text,
+                history_messages,
+                llm_service,
+            )
+        except LLMTimeoutError as error:
+            logger.warning("LLM generation timed out: %s", error)
+            raise HTTPException(status_code=504, detail=str(error))
+        except (LLMUnavailableError, LLMModelNotFoundError, LLMError) as error:
+            logger.warning("LLM generation failed: %s", error)
+            raise HTTPException(status_code=503, detail=str(error))
+
+        citations_data = retrieved.citations
+        used_llm = True
+        insufficient_context = False
+        model_name = llm_service.model_name
+
+    # Step 5: Persist session (if new) + user & assistant messages atomically
+    now = datetime.now(timezone.utc)
+    if chat_session is None:
+        chat_session = ChatSession(
+            document_id=document_id,
+            title=cleaned_question[:80],
+            created_at=now,
+            updated_at=now,
+        )
+        db.add(chat_session)
+        db.flush()
+    else:
+        chat_session.updated_at = now
+
+    user_message = ChatMessage(
+        session_id=chat_session.id,
+        role="user",
+        content=cleaned_question,
+    )
+    assistant_message = ChatMessage(
+        session_id=chat_session.id,
+        role="assistant",
+        content=answer,
+        citations=citations_data,
+    )
+    db.add_all([user_message, assistant_message])
+    db.commit()
+    db.refresh(chat_session)
+    db.refresh(user_message)
+    db.refresh(assistant_message)
+
+    return AskResponse(
+        session_id=chat_session.id,
+        user_message_id=user_message.id,
+        assistant_message_id=assistant_message.id,
+        question=cleaned_question,
+        answer=answer,
+        citations=[CitationItem.model_validate(item) for item in citations_data],
+        used_llm=used_llm,
+        insufficient_context=insufficient_context,
+        model_name=model_name,
+    )
+
+
+@router.post("/ask", response_model=AskResponse)
+async def ask_question(
+    payload: AskRequest,
+    db: Session = Depends(get_db),
+    embedding_service: EmbeddingBackend = Depends(get_embedding_service),
+    vector_store: ChromaVectorStore = Depends(get_vector_store),
+    llm_service: LLMBackend = Depends(get_llm_service),
+):
+    """Answer a question strictly grounded in indexed documents with citations."""
+    return await execute_rag_ask(
+        question=payload.question,
+        session_id=payload.session_id,
+        document_id=payload.document_id,
+        page_number=payload.page_number,
+        top_k=payload.top_k,
+        db=db,
+        embedding_service=embedding_service,
+        vector_store=vector_store,
+        llm_service=llm_service,
+    )
 
 
 @router.post(

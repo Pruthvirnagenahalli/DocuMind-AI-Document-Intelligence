@@ -16,7 +16,41 @@ from backend.app.database.session import get_db
 from backend.app.main import app
 import backend.app.models  # noqa: F401  Register ORM models on Base.metadata
 from backend.app.services.embedding_service import get_embedding_service
+from backend.app.services.llm_service import LLMHealthStatus, get_llm_service
 from backend.app.services.vector_store import ChromaVectorStore, get_vector_store
+
+
+class FakeLLMService:
+    """Deterministic local-only LLM stub for offline RAG tests."""
+
+    def __init__(self, model_name: str = "llama3.2:3b") -> None:
+        self._model_name = model_name
+        self.calls: list[list[dict[str, str]]] = []
+        self.next_response = "Grounded answer citing [Source 1]."
+
+    @property
+    def model_name(self) -> str:
+        return self._model_name
+
+    def chat(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        temperature: float | None = None,
+        num_ctx: int | None = None,
+    ) -> str:
+        self.calls.append(list(messages))
+        return self.next_response
+
+    def check_health(self) -> LLMHealthStatus:
+        return LLMHealthStatus(
+            ok=True,
+            status="connected",
+            model=self._model_name,
+            model_available=True,
+            available_models=[self._model_name],
+            detail="Fake LLM ready.",
+        )
 
 
 class FakeEmbeddingService:
@@ -98,12 +132,18 @@ def vector_store(fake_embedding_service: FakeEmbeddingService) -> ChromaVectorSt
 
 
 @pytest.fixture
+def fake_llm_service() -> FakeLLMService:
+    return FakeLLMService(model_name="llama3.2:3b")
+
+
+@pytest.fixture
 def client(
     db_session: Session,
     fake_embedding_service: FakeEmbeddingService,
     vector_store: ChromaVectorStore,
+    fake_llm_service: FakeLLMService,
 ) -> Generator[TestClient, None, None]:
-    """Provide a FastAPI TestClient wired to isolated DB, embeddings, and vector store."""
+    """Provide a FastAPI TestClient wired to isolated DB, embeddings, vector store, and LLM."""
 
     def _override_get_db() -> Generator[Session, None, None]:
         try:
@@ -115,6 +155,7 @@ def client(
     app.dependency_overrides[get_db] = _override_get_db
     app.dependency_overrides[get_embedding_service] = lambda: fake_embedding_service
     app.dependency_overrides[get_vector_store] = lambda: vector_store
+    app.dependency_overrides[get_llm_service] = lambda: fake_llm_service
     try:
         yield TestClient(app)
     finally:

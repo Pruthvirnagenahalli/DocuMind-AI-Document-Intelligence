@@ -43,3 +43,50 @@ class ChatMessageResponse(BaseModel):
     content: str
     citations: list[dict[str, Any]] | None
     created_at: datetime
+
+
+class CitationItem(BaseModel):
+    """Grounded citation referencing a persisted PostgreSQL document chunk."""
+
+    source_index: int
+    chunk_id: UUID
+    document_id: UUID
+    filename: str
+    file_type: str
+    page_number: int
+    chunk_index: int
+    score: float
+    excerpt: str
+
+
+class AskRequest(BaseModel):
+    """Request payload for Retrieval-Augmented Generation Q&A."""
+
+    question: str = Field(min_length=1)
+    session_id: UUID | None = None
+    document_id: UUID | None = None
+    page_number: int | None = Field(default=None, ge=1)
+    top_k: int | None = Field(default=None, ge=1, le=20)
+
+
+class DocumentAskRequest(BaseModel):
+    """Request payload for document-scoped RAG Q&A."""
+
+    question: str = Field(min_length=1)
+    session_id: UUID | None = None
+    page_number: int | None = Field(default=None, ge=1)
+    top_k: int | None = Field(default=None, ge=1, le=20)
+
+
+class AskResponse(BaseModel):
+    """Grounded answer with verified citations and persisted chat references."""
+
+    session_id: UUID
+    user_message_id: UUID
+    assistant_message_id: UUID
+    question: str
+    answer: str
+    citations: list[CitationItem]
+    used_llm: bool
+    insufficient_context: bool
+    model_name: str | None

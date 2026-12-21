@@ -1,4 +1,3 @@
-
 from contextlib import asynccontextmanager
 import logging
 
@@ -14,6 +13,11 @@ from backend.app.core.config import get_settings
 from backend.app.core.logging_config import setup_logging
 from backend.app.database.session import check_db_connection, dispose_engine
 from backend.app.services.embedding_service import reset_embedding_service
+from backend.app.services.llm_service import (
+    LLMBackend,
+    get_llm_service,
+    reset_llm_service,
+)
 from backend.app.services.vector_store import (
     ChromaVectorStore,
     get_vector_store,
@@ -27,8 +31,14 @@ logger = logging.getLogger(__name__)
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    logger.info("Starting %s v%s (%s)", settings.app_name, settings.app_version, settings.environment)
+    logger.info(
+        "Starting %s v%s (%s)",
+        settings.app_name,
+        settings.app_version,
+        settings.environment,
+    )
     yield
+    reset_llm_service()
     reset_embedding_service()
     reset_vector_store()
     dispose_engine()
@@ -104,6 +114,24 @@ def vector_health_check(
             "detail": detail,
         },
     )
+
+
+@app.get("/health/llm")
+def llm_health_check(
+    llm_service: LLMBackend = Depends(get_llm_service),
+):
+    health = llm_service.check_health()
+    body = {
+        "status": "ok" if health.ok else "error",
+        "ollama": health.status,
+        "model": health.model,
+        "model_available": health.model_available,
+        "available_models": health.available_models,
+        "detail": health.detail,
+    }
+    if health.ok:
+        return body
+    return JSONResponse(status_code=503, content=body)
 
 
 app.include_router(

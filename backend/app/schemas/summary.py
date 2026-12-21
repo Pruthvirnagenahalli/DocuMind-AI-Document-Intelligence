@@ -1,4 +1,5 @@
 from datetime import datetime
+from typing import Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -10,6 +11,12 @@ class SummaryCreate(BaseModel):
     summary_type: str = Field(default="brief", min_length=1, max_length=50)
     content: str = Field(min_length=1)
     model_name: str | None = Field(default=None, max_length=100)
+
+
+class SummarizeRequest(BaseModel):
+    """Payload to generate and persist a document summary using Ollama."""
+
+    summary_type: Literal["brief", "detailed", "bullet_points"] = "brief"
 
 
 class SummaryResponse(BaseModel):

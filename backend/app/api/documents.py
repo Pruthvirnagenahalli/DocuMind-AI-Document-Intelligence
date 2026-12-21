@@ -10,9 +10,11 @@ from fastapi import APIRouter, Depends, File, HTTPException, Query, Response, Up
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from backend.app.api.chat import execute_rag_ask
 from backend.app.core.config import get_settings
 from backend.app.database.session import get_db
 from backend.app.models import Document, DocumentChunk
+from backend.app.schemas.chat import AskResponse, DocumentAskRequest
 from backend.app.schemas.document import (
     DocumentChunkResponse,
     DocumentDetailResponse,
@@ -29,6 +31,7 @@ from backend.app.services.embedding_service import (
     EmbeddingBackend,
     get_embedding_service,
 )
+from backend.app.services.llm_service import LLMBackend, get_llm_service
 from backend.app.services.vector_store import (
     ChromaVectorStore,
     VectorStoreError,
@@ -399,6 +402,29 @@ async def reindex_document_endpoint(
             status_code=503,
             detail="Failed to reindex document vectors.",
         )
+
+
+@router.post("/{document_id}/ask", response_model=AskResponse)
+async def ask_document_question(
+    document_id: UUID,
+    payload: DocumentAskRequest,
+    db: Session = Depends(get_db),
+    embedding_service: EmbeddingBackend = Depends(get_embedding_service),
+    vector_store: ChromaVectorStore = Depends(get_vector_store),
+    llm_service: LLMBackend = Depends(get_llm_service),
+):
+    """Answer a question strictly grounded in a single document."""
+    return await execute_rag_ask(
+        question=payload.question,
+        session_id=payload.session_id,
+        document_id=document_id,
+        page_number=payload.page_number,
+        top_k=payload.top_k,
+        db=db,
+        embedding_service=embedding_service,
+        vector_store=vector_store,
+        llm_service=llm_service,
+    )
 
 
 @router.delete("/{document_id}", status_code=status.HTTP_204_NO_CONTENT)

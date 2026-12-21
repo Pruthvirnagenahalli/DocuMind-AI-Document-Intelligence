@@ -1,8 +1,12 @@
 from backend.app.schemas.chat import (
+    AskRequest,
+    AskResponse,
     ChatMessageCreate,
     ChatMessageResponse,
     ChatSessionCreate,
     ChatSessionResponse,
+    CitationItem,
+    DocumentAskRequest,
 )
 from backend.app.schemas.document import (
     DocumentChunkResponse,
@@ -17,13 +21,17 @@ from backend.app.schemas.search import (
     SearchResponse,
     SearchResultItem,
 )
-from backend.app.schemas.summary import SummaryCreate, SummaryResponse
+from backend.app.schemas.summary import SummarizeRequest, SummaryCreate, SummaryResponse
 
 __all__ = [
+    "AskRequest",
+    "AskResponse",
     "ChatMessageCreate",
     "ChatMessageResponse",
     "ChatSessionCreate",
     "ChatSessionResponse",
+    "CitationItem",
+    "DocumentAskRequest",
     "DocumentChunkResponse",
     "DocumentDetailResponse",
     "DocumentListItem",
@@ -33,6 +41,7 @@ __all__ = [
     "SearchRequest",
     "SearchResponse",
     "SearchResultItem",
+    "SummarizeRequest",
     "SummaryCreate",
     "SummaryResponse",
 ]
