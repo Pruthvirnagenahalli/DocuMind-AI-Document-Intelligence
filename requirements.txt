@@ -14,10 +14,10 @@ pytest>=8.0.0
 httpx>=0.27.0
 reportlab>=5.1.3
 
-# Planned for Phase 2 — PostgreSQL & SQLAlchemy (not installed yet)
-# sqlalchemy>=2.0.0
-# psycopg[binary]>=3.2.0
-# alembic>=1.14.0
+# Phase 2 — PostgreSQL & SQLAlchemy (active)
+sqlalchemy>=2.0.0
+psycopg[binary]>=3.2.0
+alembic>=1.14.0
 
 # Planned for Phase 3 — Local Embeddings & Vector Store (not installed yet)
 # fastembed>=0.5.0

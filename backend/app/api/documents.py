@@ -1,13 +1,25 @@
 
+import hashlib
 import logging
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from uuid import UUID
 
 import anyio
-from fastapi import APIRouter, File, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, HTTPException, Query, Response, UploadFile, status
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
 
 from backend.app.core.config import get_settings
-from backend.app.schemas.document import DocumentUploadResponse
+from backend.app.database.session import get_db
+from backend.app.models import Document, DocumentChunk
+from backend.app.schemas.document import (
+    DocumentChunkResponse,
+    DocumentDetailResponse,
+    DocumentListItem,
+    DocumentUploadResponse,
+    PaginatedDocumentsResponse,
+)
 from backend.app.services.document_processor import (
     create_document_chunks,
     extract_document_pages,
@@ -45,13 +57,13 @@ def _process_document(
     extension: str,
     chunk_size: int,
     chunk_overlap: int,
-) -> tuple[str, int, int]:
+) -> tuple[str, int, list[dict]]:
     """Extract pages, assemble text, and create chunks synchronously."""
 
     pages = extract_document_pages(file_path)
 
     if not pages:
-        return "", 0, 0
+        return "", 0, []
 
     if extension == ".pdf":
         extracted_text = "\n\n".join(
@@ -67,12 +79,15 @@ def _process_document(
         overlap=chunk_overlap,
     )
 
-    return extracted_text, len(pages), len(chunks)
+    return extracted_text, len(pages), chunks
 
 
 @router.post("/upload", response_model=DocumentUploadResponse)
-async def upload_document(file: UploadFile = File(...)):
-    """Upload a document, extract its text, and prepare page-aware chunks."""
+async def upload_document(
+    file: UploadFile = File(...),
+    db: Session = Depends(get_db),
+):
+    """Upload a document, extract text, chunk it, and persist to PostgreSQL."""
 
     settings = get_settings()
     extension = Path(file.filename or "").suffix.lower()
@@ -110,7 +125,7 @@ async def upload_document(file: UploadFile = File(...)):
             temporary_file.write(content)
             temporary_path = Path(temporary_file.name)
 
-        extracted_text, page_count, chunk_count = await anyio.to_thread.run_sync(
+        extracted_text, page_count, chunks = await anyio.to_thread.run_sync(
             _process_document,
             str(temporary_path),
             extension,
@@ -124,12 +139,48 @@ async def upload_document(file: UploadFile = File(...)):
                 detail="No readable text was found.",
             )
 
-        return DocumentUploadResponse(
-            filename=file.filename or f"document{extension}",
+        filename = file.filename or f"document{extension}"
+        content_sha256 = hashlib.sha256(content).hexdigest()
+
+        document = Document(
+            filename=filename,
             file_type=extension,
+            file_size_bytes=len(content),
+            content_sha256=content_sha256,
             extracted_text=extracted_text,
             page_count=page_count,
-            chunk_count=chunk_count,
+            chunk_count=len(chunks),
+            status="processed",
+        )
+        db.add(document)
+        db.flush()
+
+        chunk_records = [
+            DocumentChunk(
+                document_id=document.id,
+                chunk_index=index,
+                page_number=chunk["page_number"],
+                chunk_text=chunk["chunk_text"],
+                word_count=len(chunk["chunk_text"].split()),
+            )
+            for index, chunk in enumerate(chunks)
+        ]
+        if chunk_records:
+            db.add_all(chunk_records)
+
+        db.commit()
+        db.refresh(document)
+
+        return DocumentUploadResponse(
+            id=document.id,
+            filename=document.filename,
+            file_type=document.file_type,
+            file_size_bytes=document.file_size_bytes,
+            extracted_text=document.extracted_text,
+            page_count=document.page_count,
+            chunk_count=document.chunk_count,
+            status=document.status,
+            created_at=document.created_at,
             message="Document processed successfully.",
         )
 
@@ -137,6 +188,7 @@ async def upload_document(file: UploadFile = File(...)):
         raise
 
     except ValueError as error:
+        db.rollback()
         logger.warning("Document validation failed for %s: %s", file.filename, error)
         raise HTTPException(
             status_code=422,
@@ -144,6 +196,7 @@ async def upload_document(file: UploadFile = File(...)):
         )
 
     except Exception:
+        db.rollback()
         logger.exception("Failed to process uploaded document: %s", file.filename)
         raise HTTPException(
             status_code=422,
@@ -158,3 +211,77 @@ async def upload_document(file: UploadFile = File(...)):
                 temporary_path.unlink()
             except OSError:
                 logger.warning("Could not delete temporary file: %s", temporary_path)
+
+
+@router.get("", response_model=PaginatedDocumentsResponse)
+def list_documents(
+    skip: int = Query(default=0, ge=0),
+    limit: int = Query(default=20, ge=1, le=100),
+    db: Session = Depends(get_db),
+):
+    """List persisted documents ordered newest first."""
+
+    total = db.scalar(select(func.count()).select_from(Document)) or 0
+    documents = db.scalars(
+        select(Document)
+        .order_by(Document.created_at.desc(), Document.id.desc())
+        .offset(skip)
+        .limit(limit)
+    ).all()
+
+    return PaginatedDocumentsResponse(
+        items=[DocumentListItem.model_validate(doc) for doc in documents],
+        total=total,
+        skip=skip,
+        limit=limit,
+    )
+
+
+@router.get("/{document_id}", response_model=DocumentDetailResponse)
+def get_document(
+    document_id: UUID,
+    db: Session = Depends(get_db),
+):
+    """Retrieve full details for a single persisted document."""
+
+    document = db.get(Document, document_id)
+    if document is None:
+        raise HTTPException(status_code=404, detail="Document not found.")
+
+    return document
+
+
+@router.get("/{document_id}/chunks", response_model=list[DocumentChunkResponse])
+def list_document_chunks(
+    document_id: UUID,
+    page_number: int | None = Query(default=None, ge=1),
+    db: Session = Depends(get_db),
+):
+    """List persisted text chunks for a document, optionally filtered by page."""
+
+    document = db.get(Document, document_id)
+    if document is None:
+        raise HTTPException(status_code=404, detail="Document not found.")
+
+    stmt = select(DocumentChunk).where(DocumentChunk.document_id == document_id)
+    if page_number is not None:
+        stmt = stmt.where(DocumentChunk.page_number == page_number)
+    stmt = stmt.order_by(DocumentChunk.chunk_index.asc())
+
+    return db.scalars(stmt).all()
+
+
+@router.delete("/{document_id}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_document(
+    document_id: UUID,
+    db: Session = Depends(get_db),
+):
+    """Delete a document and cascade-delete its chunks, summaries, and linked chats."""
+
+    document = db.get(Document, document_id)
+    if document is None:
+        raise HTTPException(status_code=404, detail="Document not found.")
+
+    db.delete(document)
+    db.commit()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)

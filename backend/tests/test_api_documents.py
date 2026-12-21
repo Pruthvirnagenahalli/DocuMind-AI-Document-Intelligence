@@ -1,13 +1,10 @@
 from io import BytesIO
 
 from docx import Document
-from fastapi.testclient import TestClient
 from reportlab.pdfgen import canvas
 
 from backend.app.core.config import get_settings
 from backend.app.main import app
-
-client = TestClient(app)
 
 
 def _build_pdf_bytes(text: str | None) -> bytes:
@@ -28,7 +25,7 @@ def _build_docx_bytes(paragraph: str) -> bytes:
     return buffer.getvalue()
 
 
-def test_home_and_health_endpoints():
+def test_home_and_health_endpoints(client):
     home = client.get("/")
     assert home.status_code == 200
     assert home.json() == {
@@ -41,15 +38,18 @@ def test_home_and_health_endpoints():
     assert health.json() == {"status": "healthy"}
 
 
-def test_upload_txt_pdf_docx_success():
+def test_upload_txt_pdf_docx_success(client):
     txt_resp = client.post(
         "/api/documents/upload",
         files={"file": ("notes.txt", b"Hello DocuMind API test", "text/plain")},
     )
     assert txt_resp.status_code == 200
     txt_data = txt_resp.json()
+    assert txt_data["id"]
     assert txt_data["filename"] == "notes.txt"
     assert txt_data["file_type"] == ".txt"
+    assert txt_data["file_size_bytes"] == len(b"Hello DocuMind API test")
+    assert txt_data["status"] == "processed"
     assert "Hello DocuMind API test" in txt_data["extracted_text"]
     assert txt_data["page_count"] == 1
     assert txt_data["chunk_count"] == 1
@@ -60,6 +60,7 @@ def test_upload_txt_pdf_docx_success():
     )
     assert pdf_resp.status_code == 200
     pdf_data = pdf_resp.json()
+    assert pdf_data["id"]
     assert pdf_data["file_type"] == ".pdf"
     assert "Quarterly PDF text" in pdf_data["extracted_text"]
     assert pdf_data["page_count"] == 1
@@ -77,13 +78,14 @@ def test_upload_txt_pdf_docx_success():
     )
     assert docx_resp.status_code == 200
     docx_data = docx_resp.json()
+    assert docx_data["id"]
     assert docx_data["file_type"] == ".docx"
     assert "Project DOCX content" in docx_data["extracted_text"]
     assert docx_data["page_count"] == 1
     assert docx_data["chunk_count"] == 1
 
 
-def test_upload_validation_errors():
+def test_upload_validation_errors(client):
     bad_ext = client.post(
         "/api/documents/upload",
         files={"file": ("script.exe", b"binary", "application/octet-stream")},
@@ -115,7 +117,7 @@ def test_upload_validation_errors():
     assert binary_txt.status_code == 400
 
 
-def test_upload_blank_pdf_returns_422():
+def test_upload_blank_pdf_returns_422(client):
     blank_resp = client.post(
         "/api/documents/upload",
         files={"file": ("blank.pdf", _build_pdf_bytes(None), "application/pdf")},
@@ -124,7 +126,7 @@ def test_upload_blank_pdf_returns_422():
     assert blank_resp.json()["detail"] == "No readable text was found."
 
 
-def test_upload_oversized_file_returns_413():
+def test_upload_oversized_file_returns_413(client):
     max_bytes = get_settings().max_file_size_bytes
     big_resp = client.post(
         "/api/documents/upload",
@@ -133,7 +135,7 @@ def test_upload_oversized_file_returns_413():
     assert big_resp.status_code == 413
 
 
-def test_cors_header_allowed_origin():
+def test_cors_header_allowed_origin(client):
     resp = client.options(
         "/api/documents/upload",
         headers={
