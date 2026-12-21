@@ -11,6 +11,12 @@ from backend.app.schemas.document import (
     DocumentUploadResponse,
     PaginatedDocumentsResponse,
 )
+from backend.app.schemas.search import (
+    ReindexResponse,
+    SearchRequest,
+    SearchResponse,
+    SearchResultItem,
+)
 from backend.app.schemas.summary import SummaryCreate, SummaryResponse
 
 __all__ = [
@@ -23,6 +29,10 @@ __all__ = [
     "DocumentListItem",
     "DocumentUploadResponse",
     "PaginatedDocumentsResponse",
+    "ReindexResponse",
+    "SearchRequest",
+    "SearchResponse",
+    "SearchResultItem",
     "SummaryCreate",
     "SummaryResponse",
 ]

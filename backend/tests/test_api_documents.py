@@ -49,7 +49,7 @@ def test_upload_txt_pdf_docx_success(client):
     assert txt_data["filename"] == "notes.txt"
     assert txt_data["file_type"] == ".txt"
     assert txt_data["file_size_bytes"] == len(b"Hello DocuMind API test")
-    assert txt_data["status"] == "processed"
+    assert txt_data["status"] == "indexed"
     assert "Hello DocuMind API test" in txt_data["extracted_text"]
     assert txt_data["page_count"] == 1
     assert txt_data["chunk_count"] == 1

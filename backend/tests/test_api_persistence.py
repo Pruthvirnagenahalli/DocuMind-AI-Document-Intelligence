@@ -28,7 +28,7 @@ def test_upload_persists_document_and_chunks_and_crud(client, db_session):
     doc_id = uploaded["id"]
     assert uploaded["page_count"] == 2
     assert uploaded["chunk_count"] == 2
-    assert uploaded["status"] == "processed"
+    assert uploaded["status"] == "indexed"
 
     # List endpoint with pagination
     list_resp = client.get("/api/documents?skip=0&limit=10")

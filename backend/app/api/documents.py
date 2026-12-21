@@ -20,14 +20,48 @@ from backend.app.schemas.document import (
     DocumentUploadResponse,
     PaginatedDocumentsResponse,
 )
+from backend.app.schemas.search import ReindexResponse
 from backend.app.services.document_processor import (
     create_document_chunks,
     extract_document_pages,
+)
+from backend.app.services.embedding_service import (
+    EmbeddingBackend,
+    get_embedding_service,
+)
+from backend.app.services.vector_store import (
+    ChromaVectorStore,
+    VectorStoreError,
+    get_vector_store,
 )
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
+
+
+def _embed_and_index_payload(
+    document_id: UUID,
+    filename: str,
+    file_type: str,
+    chunk_payload: list[dict],
+    embedding_service: EmbeddingBackend,
+    vector_store: ChromaVectorStore,
+) -> int:
+    """Thread-safe embedding + ChromaDB upsert helper (no DB Session access)."""
+    if not chunk_payload:
+        vector_store.delete_document_vectors(document_id)
+        return 0
+
+    texts = [item["chunk_text"] for item in chunk_payload]
+    embeddings = embedding_service.embed_documents(texts)
+    return vector_store.index_document_chunks(
+        document_id=document_id,
+        filename=filename,
+        file_type=file_type,
+        chunks=chunk_payload,
+        embeddings=embeddings,
+    )
 
 
 def _validate_file_content(extension: str, content: bytes) -> None:
@@ -86,8 +120,10 @@ def _process_document(
 async def upload_document(
     file: UploadFile = File(...),
     db: Session = Depends(get_db),
+    embedding_service: EmbeddingBackend = Depends(get_embedding_service),
+    vector_store: ChromaVectorStore = Depends(get_vector_store),
 ):
-    """Upload a document, extract text, chunk it, and persist to PostgreSQL."""
+    """Upload a document, persist to PostgreSQL, and index vectors in ChromaDB."""
 
     settings = get_settings()
     extension = Path(file.filename or "").suffix.lower()
@@ -171,6 +207,42 @@ async def upload_document(
         db.commit()
         db.refresh(document)
 
+        chunk_payload = [
+            {
+                "id": record.id,
+                "chunk_index": record.chunk_index,
+                "page_number": record.page_number,
+                "chunk_text": record.chunk_text,
+            }
+            for record in chunk_records
+        ]
+
+        try:
+            await anyio.to_thread.run_sync(
+                _embed_and_index_payload,
+                document.id,
+                document.filename,
+                document.file_type,
+                chunk_payload,
+                embedding_service,
+                vector_store,
+            )
+            document.status = "indexed"
+            message = "Document processed and indexed successfully."
+        except Exception:
+            logger.exception(
+                "Vector indexing failed for uploaded document %s; preserving DB record.",
+                document.id,
+            )
+            document.status = "indexing_failed"
+            message = (
+                "Document processed and saved, but vector indexing failed. "
+                "Retry via POST /api/documents/{id}/reindex."
+            )
+
+        db.commit()
+        db.refresh(document)
+
         return DocumentUploadResponse(
             id=document.id,
             filename=document.filename,
@@ -181,7 +253,7 @@ async def upload_document(
             chunk_count=document.chunk_count,
             status=document.status,
             created_at=document.created_at,
-            message="Document processed successfully.",
+            message=message,
         )
 
     except HTTPException:
@@ -271,16 +343,90 @@ def list_document_chunks(
     return db.scalars(stmt).all()
 
 
-@router.delete("/{document_id}", status_code=status.HTTP_204_NO_CONTENT)
-def delete_document(
+@router.post("/{document_id}/reindex", response_model=ReindexResponse)
+async def reindex_document_endpoint(
     document_id: UUID,
     db: Session = Depends(get_db),
+    embedding_service: EmbeddingBackend = Depends(get_embedding_service),
+    vector_store: ChromaVectorStore = Depends(get_vector_store),
 ):
-    """Delete a document and cascade-delete its chunks, summaries, and linked chats."""
+    """Re-embed and replace vectors for a document from PostgreSQL chunks."""
 
     document = db.get(Document, document_id)
     if document is None:
         raise HTTPException(status_code=404, detail="Document not found.")
+
+    chunk_records = db.scalars(
+        select(DocumentChunk)
+        .where(DocumentChunk.document_id == document_id)
+        .order_by(DocumentChunk.chunk_index.asc())
+    ).all()
+
+    chunk_payload = [
+        {
+            "id": record.id,
+            "chunk_index": record.chunk_index,
+            "page_number": record.page_number,
+            "chunk_text": record.chunk_text,
+        }
+        for record in chunk_records
+    ]
+
+    try:
+        indexed_count = await anyio.to_thread.run_sync(
+            _embed_and_index_payload,
+            document.id,
+            document.filename,
+            document.file_type,
+            chunk_payload,
+            embedding_service,
+            vector_store,
+        )
+        document.status = "indexed"
+        db.commit()
+        db.refresh(document)
+        return ReindexResponse(
+            document_id=document.id,
+            indexed_chunks=indexed_count,
+            status=document.status,
+            message="Document reindexed successfully.",
+        )
+    except Exception:
+        logger.exception("Reindexing failed for document %s", document_id)
+        document.status = "indexing_failed"
+        db.commit()
+        raise HTTPException(
+            status_code=503,
+            detail="Failed to reindex document vectors.",
+        )
+
+
+@router.delete("/{document_id}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_document(
+    document_id: UUID,
+    db: Session = Depends(get_db),
+    vector_store: ChromaVectorStore = Depends(get_vector_store),
+):
+    """
+    Delete ChromaDB vectors first (fail-safe), then delete the document from
+    PostgreSQL. If vector deletion fails, return 503 and preserve DB records.
+    """
+
+    document = db.get(Document, document_id)
+    if document is None:
+        raise HTTPException(status_code=404, detail="Document not found.")
+
+    try:
+        vector_store.delete_document_vectors(document_id)
+    except VectorStoreError:
+        logger.exception(
+            "Vector cleanup failed for document %s; preserving PostgreSQL record.",
+            document_id,
+        )
+        raise HTTPException(
+            status_code=503,
+            detail="Vector store cleanup failed; document was not deleted.",
+        )
 
     db.delete(document)
     db.commit()

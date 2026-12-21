@@ -40,9 +40,20 @@ class Settings(BaseSettings):
     # Phase 2 placeholder (PostgreSQL — verified/wired in Phase 2)
     database_url: str | None = None
 
-    # Phase 3 placeholders (FastEmbed + ChromaDB — wired in Phase 3)
+    # Phase 3 settings (Local ONNX embeddings + ChromaDB)
     embedding_model: str = "BAAI/bge-small-en-v1.5"
+    embedding_onnx_file: str = "onnx/model.onnx"
+    embedding_tokenizer_file: str = "tokenizer.json"
+    embedding_max_length: int = Field(default=512, gt=0)
+    embedding_batch_size: int = Field(default=32, gt=0)
+    embedding_dimension: int = Field(default=384, gt=0)
+    embedding_query_prefix: str = (
+        "Represent this sentence for searching relevant passages: "
+    )
+    model_cache_dir: str = "data/models/hf_cache"
     chroma_persist_dir: str = "data/chroma_db"
+    chroma_collection_name: str = "documind_chunks"
+    default_search_top_k: int = Field(default=5, ge=1, le=50)
 
     # Phase 4 placeholders (Ollama — verified/wired in Phase 4)
     ollama_base_url: str = "http://localhost:11434"

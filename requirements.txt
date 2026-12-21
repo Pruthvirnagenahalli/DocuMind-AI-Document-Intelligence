@@ -19,9 +19,17 @@ sqlalchemy>=2.0.0
 psycopg[binary]>=3.2.0
 alembic>=1.14.0
 
-# Planned for Phase 3 — Local Embeddings & Vector Store (not installed yet)
+# Phase 3 — Local ONNX Embeddings & Vector Store (active)
+# Note: fastembed is optional (Linux/macOS or environments permitting mmh3 DLL).
+# On Windows with Application Control blocking mmh3, DocuMind uses direct
+# onnxruntime + tokenizers + huggingface-hub with BAAI/bge-small-en-v1.5.
+onnxruntime>=1.17.0
+tokenizers>=0.20.0
+huggingface-hub>=0.20.0
+numpy>=1.26.0
+chromadb>=0.6.0
+# Optional alternative embedding package:
 # fastembed>=0.5.0
-# chromadb>=0.6.0
 
 # Planned for Phase 4 — Ollama LLM Client (not installed yet)
 # ollama>=0.4.0
