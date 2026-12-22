@@ -1,0 +1,324 @@
+import { useEffect, useState } from "react";
+import {
+  ApiError,
+  deleteSummary,
+  generateSummary,
+  getDocument,
+  getDocumentChunks,
+  listSummaries,
+} from "../api/client";
+import type {
+  DocumentChunkResponse,
+  DocumentDetailResponse,
+  DocumentListItem,
+  SummaryResponse,
+  SummaryType,
+} from "../types/api";
+
+interface InspectorViewProps {
+  documents: DocumentListItem[];
+  selectedDocumentId: string | null;
+  onSelectDocument: (id: string) => void;
+  onAskDocument: (id: string) => void;
+}
+
+type InspectorTab = "text" | "chunks" | "summaries";
+
+export function InspectorView({
+  documents,
+  selectedDocumentId,
+  onSelectDocument,
+  onAskDocument,
+}: InspectorViewProps) {
+  const [tab, setTab] = useState<InspectorTab>("text");
+  const [detail, setDetail] = useState<DocumentDetailResponse | null>(null);
+  const [chunks, setChunks] = useState<DocumentChunkResponse[]>([]);
+  const [pageFilter, setPageFilter] = useState<string>("");
+  const [summaries, setSummaries] = useState<SummaryResponse[]>([]);
+  const [summaryType, setSummaryType] = useState<SummaryType>("brief");
+  const [loading, setLoading] = useState(false);
+  const [generating, setGenerating] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!selectedDocumentId) {
+      setDetail(null);
+      setChunks([]);
+      setSummaries([]);
+      return;
+    }
+
+    let cancelled = false;
+    setLoading(true);
+    setError(null);
+
+    const parsedPage = pageFilter.trim() ? Number(pageFilter) : null;
+    const validPage =
+      parsedPage && Number.isInteger(parsedPage) && parsedPage > 0 ? parsedPage : null;
+
+    Promise.all([
+      getDocument(selectedDocumentId),
+      getDocumentChunks(selectedDocumentId, validPage),
+      listSummaries(selectedDocumentId),
+    ])
+      .then(([docData, chunkData, summaryData]) => {
+        if (cancelled) return;
+        setDetail(docData);
+        setChunks(chunkData);
+        setSummaries(summaryData);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setError(err instanceof ApiError ? err.detail : "Failed to load document.");
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedDocumentId, pageFilter]);
+
+  const handleGenerateSummary = async () => {
+    if (!selectedDocumentId) return;
+    setGenerating(true);
+    setError(null);
+    try {
+      const created = await generateSummary(selectedDocumentId, summaryType);
+      setSummaries((prev) => [created, ...prev]);
+    } catch (err) {
+      setError(
+        err instanceof ApiError
+          ? err.detail
+          : "Failed to generate summary. Ensure Ollama is running.",
+      );
+    } finally {
+      setGenerating(false);
+    }
+  };
+
+  const handleDeleteSummary = async (summaryId: string) => {
+    if (!selectedDocumentId) return;
+    setError(null);
+    try {
+      await deleteSummary(selectedDocumentId, summaryId);
+      setSummaries((prev) => prev.filter((s) => s.id !== summaryId));
+    } catch (err) {
+      setError(err instanceof ApiError ? err.detail : "Failed to delete summary.");
+    }
+  };
+
+  return (
+    <section className="card">
+      <div className="card-header">
+        <div>
+          <h2 className="card-title">Document Inspector &amp; Summaries</h2>
+          <p className="card-subtitle">
+            Inspect extracted text, page-aware chunks, and persisted summaries.
+          </p>
+        </div>
+        {selectedDocumentId && (
+          <button
+            type="button"
+            className="btn btn-primary btn-sm"
+            onClick={() => onAskDocument(selectedDocumentId)}
+          >
+            Ask About This Document
+          </button>
+        )}
+      </div>
+
+      <div className="form-row" style={{ marginBottom: 14 }}>
+        <div className="field field-grow">
+          <label htmlFor="inspector-doc-select">Document</label>
+          <select
+            id="inspector-doc-select"
+            className="select"
+            value={selectedDocumentId ?? ""}
+            onChange={(e) => {
+              setPageFilter("");
+              onSelectDocument(e.target.value);
+            }}
+          >
+            <option value="">Select a document...</option>
+            {documents.map((doc) => (
+              <option key={doc.id} value={doc.id}>
+                {doc.filename} ({doc.page_count}p, {doc.chunk_count} chunks)
+              </option>
+            ))}
+          </select>
+        </div>
+      </div>
+
+      {error && (
+        <div className="alert alert-error" style={{ marginBottom: 12 }}>
+          <span>{error}</span>
+          <button type="button" className="btn btn-sm" onClick={() => setError(null)}>
+            Dismiss
+          </button>
+        </div>
+      )}
+
+      {!selectedDocumentId ? (
+        <div className="empty-state">
+          <strong>Select a document to inspect</strong>
+          Pick a document above or click Inspect from the Document Library.
+        </div>
+      ) : loading && !detail ? (
+        <div className="empty-state">Loading document details...</div>
+      ) : detail ? (
+        <>
+          <div className="meta-line" style={{ marginBottom: 12 }}>
+            <span className="badge badge-neutral">
+              {detail.file_type.replace(".", "").toUpperCase()}
+            </span>
+            <span
+              className={`badge ${detail.status === "indexed" ? "badge-ok" : "badge-warn"}`}
+            >
+              {detail.status}
+            </span>
+            <span>{detail.page_count} page(s)</span>
+            <span>{detail.chunk_count} chunk(s)</span>
+            <span style={{ fontFamily: "var(--font-mono)", fontSize: 11 }}>
+              SHA-256: {detail.content_sha256.slice(0, 12)}...
+            </span>
+          </div>
+
+          <div className="tabs" role="tablist">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === "text"}
+              className={`tab-btn${tab === "text" ? " active" : ""}`}
+              onClick={() => setTab("text")}
+            >
+              Extracted Text
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === "chunks"}
+              className={`tab-btn${tab === "chunks" ? " active" : ""}`}
+              onClick={() => setTab("chunks")}
+            >
+              Chunks ({chunks.length})
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === "summaries"}
+              className={`tab-btn${tab === "summaries" ? " active" : ""}`}
+              onClick={() => setTab("summaries")}
+            >
+              Summaries ({summaries.length})
+            </button>
+          </div>
+
+          {tab === "text" && <pre className="pre-text">{detail.extracted_text}</pre>}
+
+          {tab === "chunks" && (
+            <div className="stack">
+              <div className="form-row">
+                <div className="field" style={{ maxWidth: 160 }}>
+                  <label htmlFor="chunk-page-filter">Filter by page</label>
+                  <input
+                    id="chunk-page-filter"
+                    type="number"
+                    min={1}
+                    max={detail.page_count}
+                    className="input"
+                    placeholder="All pages"
+                    value={pageFilter}
+                    onChange={(e) => setPageFilter(e.target.value)}
+                  />
+                </div>
+                {pageFilter && (
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => setPageFilter("")}
+                  >
+                    Clear Filter
+                  </button>
+                )}
+              </div>
+
+              {chunks.length === 0 ? (
+                <div className="empty-state">No chunks match the selected page.</div>
+              ) : (
+                chunks.map((chunk) => (
+                  <div key={chunk.id} className="chunk-card">
+                    <div className="meta-line">
+                      <span className="badge badge-neutral">Page {chunk.page_number}</span>
+                      <span>Chunk #{chunk.chunk_index}</span>
+                      <span>{chunk.word_count} words</span>
+                    </div>
+                    <p className="message-body">{chunk.chunk_text}</p>
+                  </div>
+                ))
+              )}
+            </div>
+          )}
+
+          {tab === "summaries" && (
+            <div className="stack">
+              <div className="form-row">
+                <div className="field" style={{ maxWidth: 220 }}>
+                  <label htmlFor="summary-type-select">Summary style</label>
+                  <select
+                    id="summary-type-select"
+                    className="select"
+                    value={summaryType}
+                    onChange={(e) => setSummaryType(e.target.value as SummaryType)}
+                  >
+                    <option value="brief">Brief (3–5 sentences)</option>
+                    <option value="detailed">Detailed</option>
+                    <option value="bullet_points">Bullet Points</option>
+                  </select>
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={generating}
+                  onClick={() => void handleGenerateSummary()}
+                >
+                  {generating ? "Generating..." : "Generate Summary"}
+                </button>
+              </div>
+
+              {summaries.length === 0 ? (
+                <div className="empty-state">
+                  <strong>No summaries yet</strong>
+                  Generate a summary using the local Ollama model above.
+                </div>
+              ) : (
+                summaries.map((summary) => (
+                  <div key={summary.id} className="summary-card">
+                    <div className="card-header" style={{ marginBottom: 8 }}>
+                      <div className="meta-line" style={{ marginBottom: 0 }}>
+                        <span className="badge badge-neutral">
+                          {summary.summary_type.replace("_", " ")}
+                        </span>
+                        {summary.model_name && <span>Model: {summary.model_name}</span>}
+                        <span>{new Date(summary.created_at).toLocaleString()}</span>
+                      </div>
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-danger"
+                        onClick={() => void handleDeleteSummary(summary.id)}
+                      >
+                        Delete
+                      </button>
+                    </div>
+                    <p className="message-body">{summary.content}</p>
+                  </div>
+                ))
+              )}
+            </div>
+          )}
+        </>
+      ) : null}
+    </section>
+  );
+}

@@ -1,0 +1,374 @@
+import { useEffect, useState, type FormEvent } from "react";
+import {
+  ApiError,
+  askDocumentQuestion,
+  askQuestion,
+  deleteChatSession,
+  listChatMessages,
+  listChatSessions,
+} from "../api/client";
+import type {
+  ChatMessageResponse,
+  ChatSessionResponse,
+  DocumentListItem,
+} from "../types/api";
+
+interface ChatViewProps {
+  documents: DocumentListItem[];
+  scopedDocumentId: string | null;
+  onChangeScopedDocument: (id: string | null) => void;
+  onInspectDocument: (documentId: string) => void;
+}
+
+export function ChatView({
+  documents,
+  scopedDocumentId,
+  onChangeScopedDocument,
+  onInspectDocument,
+}: ChatViewProps) {
+  const [sessions, setSessions] = useState<ChatSessionResponse[]>([]);
+  const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
+  const [messages, setMessages] = useState<ChatMessageResponse[]>([]);
+  const [question, setQuestion] = useState("");
+  const [pageNumber, setPageNumber] = useState("");
+  const [loadingSessions, setLoadingSessions] = useState(false);
+  const [loadingMessages, setLoadingMessages] = useState(false);
+  const [sending, setSending] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [lastMeta, setLastMeta] = useState<{
+    usedLlm: boolean;
+    insufficient: boolean;
+    modelName: string | null;
+  } | null>(null);
+
+  const loadSessions = async () => {
+    setLoadingSessions(true);
+    try {
+      const data = await listChatSessions(null);
+      setSessions(data);
+    } catch (err) {
+      setError(err instanceof ApiError ? err.detail : "Failed to load chat sessions.");
+    } finally {
+      setLoadingSessions(false);
+    }
+  };
+
+  useEffect(() => {
+    void loadSessions();
+  }, []);
+
+  useEffect(() => {
+    if (!activeSessionId) {
+      setMessages([]);
+      return;
+    }
+
+    let cancelled = false;
+    setLoadingMessages(true);
+    setError(null);
+    listChatMessages(activeSessionId)
+      .then((data) => {
+        if (!cancelled) setMessages(data);
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setError(err instanceof ApiError ? err.detail : "Failed to load messages.");
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingMessages(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [activeSessionId]);
+
+  const handleNewChat = () => {
+    setActiveSessionId(null);
+    setMessages([]);
+    setLastMeta(null);
+    setError(null);
+  };
+
+  const handleDeleteSession = async (sessionId: string) => {
+    setError(null);
+    try {
+      await deleteChatSession(sessionId);
+      setSessions((prev) => prev.filter((s) => s.id !== sessionId));
+      if (activeSessionId === sessionId) {
+        handleNewChat();
+      }
+    } catch (err) {
+      setError(err instanceof ApiError ? err.detail : "Failed to delete session.");
+    }
+  };
+
+  const handleSend = async (e: FormEvent) => {
+    e.preventDefault();
+    const cleaned = question.trim();
+    if (!cleaned || sending) return;
+
+    setSending(true);
+    setError(null);
+
+    const parsedPage = pageNumber.trim() ? Number(pageNumber) : null;
+    const validPage = parsedPage && parsedPage > 0 ? parsedPage : null;
+
+    try {
+      const res = scopedDocumentId
+        ? await askDocumentQuestion(scopedDocumentId, {
+            question: cleaned,
+            session_id: activeSessionId,
+            page_number: validPage,
+          })
+        : await askQuestion({
+            question: cleaned,
+            session_id: activeSessionId,
+            page_number: validPage,
+          });
+
+      setQuestion("");
+      setLastMeta({
+        usedLlm: res.used_llm,
+        insufficient: res.insufficient_context,
+        modelName: res.model_name,
+      });
+
+      const updatedMessages = await listChatMessages(res.session_id);
+      setMessages(updatedMessages);
+      setActiveSessionId(res.session_id);
+      await loadSessions();
+    } catch (err) {
+      setError(
+        err instanceof ApiError
+          ? err.detail
+          : "Unable to get an answer. Check that Ollama and the backend are running.",
+      );
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const docNameById = new Map(documents.map((d) => [d.id, d.filename]));
+
+  return (
+    <div className="chat-layout">
+      <aside className="card">
+        <div className="card-header">
+          <h2 className="card-title">Chat Sessions</h2>
+          <button type="button" className="btn btn-sm btn-primary" onClick={handleNewChat}>
+            New Chat
+          </button>
+        </div>
+
+        {loadingSessions && sessions.length === 0 ? (
+          <div className="empty-state">Loading sessions...</div>
+        ) : sessions.length === 0 ? (
+          <div className="empty-state">
+            <strong>No conversations yet</strong>
+            Ask a question to start a session.
+          </div>
+        ) : (
+          <div className="session-list">
+            {sessions.map((session) => (
+              <div
+                key={session.id}
+                className={`session-item${session.id === activeSessionId ? " active" : ""}`}
+              >
+                <button
+                  type="button"
+                  className="session-btn"
+                  onClick={() => {
+                    setActiveSessionId(session.id);
+                    onChangeScopedDocument(session.document_id);
+                    setLastMeta(null);
+                  }}
+                >
+                  <div className="session-title">{session.title || "Untitled Chat"}</div>
+                  <div className="session-meta">
+                    {session.document_id
+                      ? docNameById.get(session.document_id) ?? "Scoped doc"
+                      : "All documents"}
+                  </div>
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-danger"
+                  aria-label="Delete chat session"
+                  onClick={() => void handleDeleteSession(session.id)}
+                >
+                  ×
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+      </aside>
+
+      <section className="card">
+        <div className="card-header">
+          <div>
+            <h2 className="card-title">Grounded AI Chat</h2>
+            <p className="card-subtitle">
+              Answers are strictly grounded in indexed chunks with verified source citations.
+            </p>
+          </div>
+          {lastMeta && (
+            <div className="meta-line" style={{ marginBottom: 0 }}>
+              {lastMeta.insufficient ? (
+                <span className="badge badge-warn">Insufficient Context (LLM Skipped)</span>
+              ) : (
+                <span className="badge badge-ok">
+                  {lastMeta.modelName ?? "Ollama"}
+                </span>
+              )}
+            </div>
+          )}
+        </div>
+
+        {error && (
+          <div className="alert alert-error" style={{ marginBottom: 12 }}>
+            <span>{error}</span>
+            <button type="button" className="btn btn-sm" onClick={() => setError(null)}>
+              Dismiss
+            </button>
+          </div>
+        )}
+
+        <div className="chat-thread" aria-live="polite">
+          {loadingMessages ? (
+            <div className="empty-state">Loading conversation...</div>
+          ) : messages.length === 0 ? (
+            <div className="empty-state">
+              <strong>Ask a question about your documents</strong>
+              Questions outside the indexed content are refused without calling Ollama.
+            </div>
+          ) : (
+            messages.map((msg) => {
+              const hasCitations = msg.citations && msg.citations.length > 0;
+              const isInsufficient =
+                msg.role === "assistant" && (!msg.citations || msg.citations.length === 0);
+
+              return (
+                <div
+                  key={msg.id}
+                  className={`message ${msg.role === "user" ? "message-user" : "message-assistant"}`}
+                >
+                  <div className="message-role">
+                    <span>{msg.role === "user" ? "You" : "DocuMind"}</span>
+                    {isInsufficient && (
+                      <span className="badge badge-warn">No Matching Sources</span>
+                    )}
+                  </div>
+                  <p className="message-body">{msg.content}</p>
+
+                  {hasCitations && (
+                    <div className="citations-box">
+                      <div style={{ fontSize: 11, fontWeight: 600, color: "var(--text-muted)" }}>
+                        VERIFIED SOURCES
+                      </div>
+                      {msg.citations!.map((cite) => (
+                        <div key={cite.chunk_id} className="citation-item">
+                          <div className="meta-line" style={{ marginBottom: 4 }}>
+                            <strong>[Source {cite.source_index}]</strong>
+                            <span>{cite.filename}</span>
+                            <span className="badge badge-neutral">
+                              Page {cite.page_number}
+                            </span>
+                            <span>Chunk #{cite.chunk_index}</span>
+                            <span className="badge badge-ok">
+                              {(cite.score * 100).toFixed(1)}%
+                            </span>
+                            <button
+                              type="button"
+                              className="btn btn-sm"
+                              style={{ marginLeft: "auto" }}
+                              onClick={() => onInspectDocument(cite.document_id)}
+                            >
+                              Open
+                            </button>
+                          </div>
+                          <div style={{ color: "var(--text-muted)" }}>{cite.excerpt}</div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              );
+            })
+          )}
+          {sending && (
+            <div className="message message-assistant">
+              <div className="message-role">DocuMind</div>
+              <p className="message-body" style={{ color: "var(--text-muted)" }}>
+                Retrieving relevant passages and generating a grounded answer...
+              </p>
+            </div>
+          )}
+        </div>
+
+        <form onSubmit={(e) => void handleSend(e)} className="chat-composer">
+          <div className="form-row">
+            <div className="field field-grow">
+              <label htmlFor="chat-doc-scope">Document scope</label>
+              <select
+                id="chat-doc-scope"
+                className="select"
+                value={scopedDocumentId ?? ""}
+                disabled={activeSessionId !== null}
+                onChange={(e) => onChangeScopedDocument(e.target.value || null)}
+              >
+                <option value="">All indexed documents</option>
+                {documents.map((doc) => (
+                  <option key={doc.id} value={doc.id}>
+                    {doc.filename}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="field" style={{ maxWidth: 110 }}>
+              <label htmlFor="chat-page-scope">Page filter</label>
+              <input
+                id="chat-page-scope"
+                type="number"
+                min={1}
+                className="input"
+                placeholder="Any"
+                value={pageNumber}
+                onChange={(e) => setPageNumber(e.target.value)}
+              />
+            </div>
+          </div>
+
+          <div className="form-row">
+            <div className="field field-grow">
+              <label htmlFor="chat-question">Question</label>
+              <textarea
+                id="chat-question"
+                className="textarea"
+                rows={2}
+                placeholder="Ask a question grounded in your uploaded documents..."
+                value={question}
+                onChange={(e) => setQuestion(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && !e.shiftKey) {
+                    e.preventDefault();
+                    void handleSend(e);
+                  }
+                }}
+              />
+            </div>
+            <button
+              type="submit"
+              className="btn btn-primary"
+              disabled={sending || !question.trim()}
+            >
+              {sending ? "Thinking..." : "Send"}
+            </button>
+          </div>
+        </form>
+      </section>
+    </div>
+  );
+}
