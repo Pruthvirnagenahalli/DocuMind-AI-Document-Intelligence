@@ -176,3 +176,26 @@ export interface AskResponse {
   insufficient_context: boolean;
   model_name: string | null;
 }
+
+export type RagStreamEvent =
+  | {
+      type: "meta";
+      citations: CitationItem[];
+      used_llm: boolean;
+      insufficient_context: boolean;
+      model_name: string | null;
+    }
+  | { type: "token"; content: string }
+  | ({ type: "done" } & AskResponse)
+  | { type: "error"; code: string; detail: string };
+
+export type SummaryStreamEvent =
+  | {
+      type: "meta";
+      document_id: string;
+      summary_type: SummaryType;
+      model_name: string;
+    }
+  | { type: "token"; content: string }
+  | { type: "done"; summary: SummaryResponse }
+  | { type: "error"; code: string; detail: string };

@@ -1,3 +1,4 @@
+from collections.abc import Iterator
 from dataclasses import dataclass
 import logging
 from typing import Any
@@ -197,22 +198,35 @@ def generate_grounded_answer(
     return llm_service.chat(messages, num_predict=num_predict)
 
 
-def generate_document_summary(
+def stream_grounded_answer(
+    question: str,
+    context_text: str,
+    history_messages: list[dict[str, str]],
+    llm_service: LLMBackend,
+    *,
+    num_predict: int | None = None,
+) -> Iterator[str]:
+    """Thread-safe streaming grounded answer generation via the LLM backend."""
+    messages = build_rag_messages(
+        question=question,
+        context_text=context_text,
+        history_messages=history_messages,
+    )
+    return llm_service.stream_chat(messages, num_predict=num_predict)
+
+
+def _build_summary_messages(
     extracted_text: str,
     filename: str,
     summary_type: str,
-    llm_service: LLMBackend,
-    *,
-    max_context_chars: int = 6000,
-    num_predict: int | None = None,
-) -> str:
-    """Thread-safe grounded document summarization via the configured LLM backend."""
+    max_context_chars: int,
+) -> list[dict[str, str]]:
     instruction = SUMMARY_INSTRUCTIONS.get(summary_type, SUMMARY_INSTRUCTIONS["brief"])
     trimmed_text = extracted_text.strip()
     if len(trimmed_text) > max_context_chars:
         trimmed_text = trimmed_text[:max_context_chars].rstrip()
 
-    messages = [
+    return [
         {"role": "system", "content": SUMMARY_SYSTEM_PROMPT},
         {
             "role": "user",
@@ -223,4 +237,41 @@ def generate_document_summary(
             ),
         },
     ]
+
+
+def generate_document_summary(
+    extracted_text: str,
+    filename: str,
+    summary_type: str,
+    llm_service: LLMBackend,
+    *,
+    max_context_chars: int = 6000,
+    num_predict: int | None = None,
+) -> str:
+    """Thread-safe grounded document summarization via the configured LLM backend."""
+    messages = _build_summary_messages(
+        extracted_text=extracted_text,
+        filename=filename,
+        summary_type=summary_type,
+        max_context_chars=max_context_chars,
+    )
     return llm_service.chat(messages, num_predict=num_predict)
+
+
+def stream_document_summary(
+    extracted_text: str,
+    filename: str,
+    summary_type: str,
+    llm_service: LLMBackend,
+    *,
+    max_context_chars: int = 6000,
+    num_predict: int | None = None,
+) -> Iterator[str]:
+    """Thread-safe streaming document summarization via the LLM backend."""
+    messages = _build_summary_messages(
+        extracted_text=extracted_text,
+        filename=filename,
+        summary_type=summary_type,
+        max_context_chars=max_context_chars,
+    )
+    return llm_service.stream_chat(messages, num_predict=num_predict)

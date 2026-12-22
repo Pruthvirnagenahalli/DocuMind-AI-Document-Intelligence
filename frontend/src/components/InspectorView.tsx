@@ -1,8 +1,8 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   ApiError,
   deleteSummary,
-  generateSummary,
+  generateSummaryStream,
   getDocument,
   getDocumentChunks,
   listSummaries,
@@ -12,6 +12,7 @@ import type {
   DocumentDetailResponse,
   DocumentListItem,
   SummaryResponse,
+  SummaryStreamEvent,
   SummaryType,
 } from "../types/api";
 
@@ -40,7 +41,17 @@ export function InspectorView({
   const [loading, setLoading] = useState(false);
   const [loadingChunks, setLoadingChunks] = useState(false);
   const [generating, setGenerating] = useState(false);
+  const [streamingSummary, setStreamingSummary] = useState("");
+  const [summaryNotice, setSummaryNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const summaryAbortRef = useRef<AbortController | null>(null);
+  const summaryInFlightRef = useRef(false);
+
+  useEffect(() => {
+    return () => {
+      summaryAbortRef.current?.abort();
+    };
+  }, []);
 
   // Debounce page-filter input so typing does not fire a request per keystroke.
   useEffect(() => {
@@ -124,21 +135,65 @@ export function InspectorView({
     };
   }, [selectedDocumentId, debouncedPageFilter]);
 
+  const handleStopSummary = () => {
+    summaryAbortRef.current?.abort();
+  };
+
   const handleGenerateSummary = async () => {
-    if (!selectedDocumentId) return;
+    if (!selectedDocumentId || summaryInFlightRef.current) return;
+
+    summaryInFlightRef.current = true;
+    const controller = new AbortController();
+    summaryAbortRef.current = controller;
+
     setGenerating(true);
+    setStreamingSummary("");
+    setSummaryNotice(null);
     setError(null);
+
+    let completedSummary: SummaryResponse | null = null;
+    let streamError: string | null = null;
+
+    const onEvent = (event: SummaryStreamEvent) => {
+      if (event.type === "token") {
+        setStreamingSummary((prev) => prev + event.content);
+      } else if (event.type === "done") {
+        completedSummary = event.summary;
+      } else if (event.type === "error") {
+        streamError = event.detail;
+      }
+    };
+
     try {
-      const created = await generateSummary(selectedDocumentId, summaryType);
-      setSummaries((prev) => [created, ...prev]);
+      await generateSummaryStream(selectedDocumentId, summaryType, {
+        signal: controller.signal,
+        onEvent,
+      });
+
+      if (streamError) {
+        setError(streamError);
+        return;
+      }
+      if (!completedSummary) {
+        setError("Summary stream ended unexpectedly. Summary was not saved.");
+        return;
+      }
+      setSummaries((prev) => [completedSummary!, ...prev]);
     } catch (err) {
-      setError(
-        err instanceof ApiError
-          ? err.detail
-          : "Failed to generate summary. Ensure Ollama is running.",
-      );
+      if (err instanceof DOMException && err.name === "AbortError") {
+        setSummaryNotice("Summary generation stopped. Partial text was not saved.");
+      } else {
+        setError(
+          err instanceof ApiError
+            ? err.detail
+            : "Failed to generate summary. Ensure Ollama is running.",
+        );
+      }
     } finally {
+      summaryInFlightRef.current = false;
+      summaryAbortRef.current = null;
       setGenerating(false);
+      setStreamingSummary("");
     }
   };
 
@@ -331,9 +386,46 @@ export function InspectorView({
                 >
                   {generating ? "Generating..." : "Generate Summary"}
                 </button>
+                {generating && (
+                  <button
+                    type="button"
+                    className="btn btn-danger"
+                    onClick={handleStopSummary}
+                  >
+                    Stop Generation
+                  </button>
+                )}
               </div>
 
-              {summaries.length === 0 ? (
+              {summaryNotice && (
+                <div className="alert alert-warn">
+                  <span>{summaryNotice}</span>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => setSummaryNotice(null)}
+                  >
+                    Dismiss
+                  </button>
+                </div>
+              )}
+
+              {generating && (
+                <div className="summary-card">
+                  <div className="meta-line">
+                    <span className="badge badge-neutral">Streaming</span>
+                    <span>{summaryType.replace("_", " ")}</span>
+                  </div>
+                  <p
+                    className="message-body"
+                    style={streamingSummary ? undefined : { color: "var(--text-muted)" }}
+                  >
+                    {streamingSummary || "Preparing document summary with Ollama..."}
+                  </p>
+                </div>
+              )}
+
+              {summaries.length === 0 && !generating ? (
                 <div className="empty-state">
                   <strong>No summaries yet</strong>
                   Generate a summary using the local Ollama model above.

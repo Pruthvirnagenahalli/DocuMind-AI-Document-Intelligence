@@ -1,4 +1,6 @@
+from collections.abc import Iterator
 from dataclasses import dataclass
+import json
 import logging
 import threading
 from typing import Protocol
@@ -52,6 +54,15 @@ class LLMBackend(Protocol):
         num_ctx: int | None = None,
         num_predict: int | None = None,
     ) -> str: ...
+
+    def stream_chat(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        temperature: float | None = None,
+        num_ctx: int | None = None,
+        num_predict: int | None = None,
+    ) -> Iterator[str]: ...
 
     def check_health(self) -> LLMHealthStatus: ...
 
@@ -290,6 +301,109 @@ class OllamaService:
             raise LLMError("Ollama returned an empty response.")
 
         return content.strip()
+
+    def stream_chat(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        temperature: float | None = None,
+        num_ctx: int | None = None,
+        num_predict: int | None = None,
+    ) -> Iterator[str]:
+        """Stream generated text chunks from Ollama POST /api/chat (stream=True)."""
+        if not messages:
+            raise ValueError("Chat messages must not be empty.")
+
+        options: dict[str, int | float] = {
+            "temperature": self._temperature if temperature is None else temperature,
+            "num_ctx": self._num_ctx if num_ctx is None else num_ctx,
+        }
+        if num_predict is not None:
+            options["num_predict"] = num_predict
+
+        payload = {
+            "model": self._model_name,
+            "messages": messages,
+            "stream": True,
+            "keep_alive": self._keep_alive,
+            "options": options,
+        }
+
+        emitted_any = False
+        try:
+            with self._get_client().stream(
+                "POST",
+                "/api/chat",
+                json=payload,
+                timeout=self._timeout_seconds,
+            ) as response:
+                if response.status_code == 404:
+                    raise LLMModelNotFoundError(
+                        f"Model '{self._model_name}' is not available in Ollama."
+                    )
+
+                if response.status_code != 200:
+                    response.read()
+                    error_detail = ""
+                    try:
+                        error_detail = str(response.json().get("error", ""))
+                    except Exception:
+                        error_detail = response.text[:200]
+
+                    if "not found" in error_detail.lower():
+                        raise LLMModelNotFoundError(
+                            f"Model '{self._model_name}' is not available in Ollama."
+                        )
+
+                    raise LLMError(
+                        f"Ollama /api/chat returned status {response.status_code}: {error_detail}".strip()
+                    )
+
+                for line in response.iter_lines():
+                    if not line:
+                        continue
+                    try:
+                        data = json.loads(line)
+                    except json.JSONDecodeError as error:
+                        logger.warning("Malformed NDJSON line from Ollama stream.")
+                        raise LLMError(
+                            "Ollama returned a malformed streaming response."
+                        ) from error
+
+                    if not isinstance(data, dict):
+                        raise LLMError("Ollama returned a malformed streaming response.")
+
+                    if data.get("error"):
+                        detail = str(data["error"])
+                        if "not found" in detail.lower():
+                            raise LLMModelNotFoundError(
+                                f"Model '{self._model_name}' is not available in Ollama."
+                            )
+                        raise LLMError(f"Ollama stream error: {detail}")
+
+                    chunk = (data.get("message") or {}).get("content", "")
+                    if isinstance(chunk, str) and chunk:
+                        emitted_any = True
+                        yield chunk
+
+                    if data.get("done") is True:
+                        break
+        except httpx.TimeoutException as error:
+            logger.warning("Ollama stream timed out for model %s", self._model_name)
+            raise LLMTimeoutError(
+                f"Ollama stream timed out after {self._timeout_seconds}s."
+            ) from error
+        except httpx.ConnectError as error:
+            logger.warning("Ollama server unreachable at %s", self._base_url)
+            raise LLMUnavailableError(
+                "Ollama server is not reachable. Ensure Ollama is running."
+            ) from error
+        except httpx.RequestError as error:
+            logger.exception("Ollama streaming request failed.")
+            raise LLMUnavailableError(f"Failed to contact Ollama server: {error}") from error
+
+        if not emitted_any:
+            raise LLMError("Ollama returned an empty response.")
 
 
 _llm_lock = threading.Lock()

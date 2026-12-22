@@ -239,3 +239,96 @@ export async function askDocumentQuestion(
     },
   );
 }
+
+interface StreamOptions<T> {
+  signal?: AbortSignal;
+  onEvent: (event: T) => void;
+}
+
+async function streamNdjson<T>(
+  path: string,
+  body: unknown,
+  { signal, onEvent }: StreamOptions<T>,
+): Promise<void> {
+  const response = await fetch(path, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+    signal,
+  });
+
+  if (!response.ok) {
+    let detail = `Request failed (${response.status})`;
+    try {
+      const data = (await response.json()) as { detail?: string; message?: string };
+      detail = data.detail || data.message || detail;
+    } catch {
+      // ignore non-JSON error body
+    }
+    throw new ApiError(response.status, detail);
+  }
+
+  if (!response.body) {
+    throw new ApiError(500, "Streaming response body is unavailable.");
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split("\n");
+      buffer = lines.pop() ?? "";
+
+      for (const rawLine of lines) {
+        const line = rawLine.trim();
+        if (!line) continue;
+        onEvent(JSON.parse(line) as T);
+      }
+    }
+
+    buffer += decoder.decode();
+    const trailing = buffer.trim();
+    if (trailing) {
+      onEvent(JSON.parse(trailing) as T);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+export async function askQuestionStream(
+  payload: AskRequest,
+  options: StreamOptions<import("../types/api").RagStreamEvent>,
+): Promise<void> {
+  return streamNdjson("/api/chat/ask/stream", payload, options);
+}
+
+export async function askDocumentQuestionStream(
+  documentId: string,
+  payload: DocumentAskRequest,
+  options: StreamOptions<import("../types/api").RagStreamEvent>,
+): Promise<void> {
+  return streamNdjson(
+    `/api/documents/${encodeURIComponent(documentId)}/ask/stream`,
+    payload,
+    options,
+  );
+}
+
+export async function generateSummaryStream(
+  documentId: string,
+  summaryType: SummaryType,
+  options: StreamOptions<import("../types/api").SummaryStreamEvent>,
+): Promise<void> {
+  return streamNdjson(
+    `/api/documents/${encodeURIComponent(documentId)}/summarize/stream`,
+    { summary_type: summaryType },
+    options,
+  );
+}

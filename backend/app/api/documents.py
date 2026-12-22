@@ -6,11 +6,11 @@ from tempfile import NamedTemporaryFile
 from uuid import UUID
 
 import anyio
-from fastapi import APIRouter, Depends, File, HTTPException, Query, Response, UploadFile, status
+from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, Response, UploadFile, status
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session, defer
 
-from backend.app.api.chat import execute_rag_ask
+from backend.app.api.chat import execute_rag_ask, stream_rag_ask
 from backend.app.core.config import get_settings
 from backend.app.database.session import get_db
 from backend.app.models import Document, DocumentChunk
@@ -416,6 +416,31 @@ async def ask_document_question(
 ):
     """Answer a question strictly grounded in a single document."""
     return await execute_rag_ask(
+        question=payload.question,
+        session_id=payload.session_id,
+        document_id=document_id,
+        page_number=payload.page_number,
+        top_k=payload.top_k,
+        db=db,
+        embedding_service=embedding_service,
+        vector_store=vector_store,
+        llm_service=llm_service,
+    )
+
+
+@router.post("/{document_id}/ask/stream")
+async def ask_document_question_stream(
+    document_id: UUID,
+    request: Request,
+    payload: DocumentAskRequest,
+    db: Session = Depends(get_db),
+    embedding_service: EmbeddingBackend = Depends(get_embedding_service),
+    vector_store: ChromaVectorStore = Depends(get_vector_store),
+    llm_service: LLMBackend = Depends(get_llm_service),
+):
+    """Stream a grounded RAG answer scoped to a single document as NDJSON."""
+    return await stream_rag_ask(
+        request=request,
         question=payload.question,
         session_id=payload.session_id,
         document_id=document_id,

@@ -1,16 +1,18 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import {
   ApiError,
-  askDocumentQuestion,
-  askQuestion,
+  askDocumentQuestionStream,
+  askQuestionStream,
   deleteChatSession,
   listChatMessages,
   listChatSessions,
 } from "../api/client";
 import type {
+  AskResponse,
   ChatMessageResponse,
   ChatSessionResponse,
   DocumentListItem,
+  RagStreamEvent,
 } from "../types/api";
 
 interface ChatViewProps {
@@ -34,6 +36,10 @@ export function ChatView({
   const [loadingSessions, setLoadingSessions] = useState(false);
   const [loadingMessages, setLoadingMessages] = useState(false);
   const [sending, setSending] = useState(false);
+  const [streamingQuestion, setStreamingQuestion] = useState<string | null>(null);
+  const [streamingAnswer, setStreamingAnswer] = useState("");
+  const [streamingStatus, setStreamingStatus] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [lastMeta, setLastMeta] = useState<{
     usedLlm: boolean;
@@ -41,6 +47,14 @@ export function ChatView({
     modelName: string | null;
   } | null>(null);
   const skipNextFetchRef = useRef<string | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
+  const inFlightRef = useRef(false);
+
+  useEffect(() => {
+    return () => {
+      abortRef.current?.abort();
+    };
+  }, []);
 
   const loadSessions = async () => {
     setLoadingSessions(true);
@@ -91,10 +105,16 @@ export function ChatView({
     };
   }, [activeSessionId]);
 
+  const handleStop = () => {
+    abortRef.current?.abort();
+  };
+
   const handleNewChat = () => {
+    abortRef.current?.abort();
     setActiveSessionId(null);
     setMessages([]);
     setLastMeta(null);
+    setNotice(null);
     setError(null);
   };
 
@@ -114,28 +134,82 @@ export function ChatView({
   const handleSend = async (e: FormEvent) => {
     e.preventDefault();
     const cleaned = question.trim();
-    if (!cleaned || sending) return;
+    if (!cleaned || inFlightRef.current) return;
+
+    inFlightRef.current = true;
+    const controller = new AbortController();
+    abortRef.current = controller;
 
     setSending(true);
+    setStreamingQuestion(cleaned);
+    setStreamingAnswer("");
+    setStreamingStatus("Retrieving relevant passages...");
+    setNotice(null);
     setError(null);
+    setQuestion("");
 
     const parsedPage = pageNumber.trim() ? Number(pageNumber) : null;
     const validPage = parsedPage && parsedPage > 0 ? parsedPage : null;
 
-    try {
-      const res = scopedDocumentId
-        ? await askDocumentQuestion(scopedDocumentId, {
-            question: cleaned,
-            session_id: activeSessionId,
-            page_number: validPage,
-          })
-        : await askQuestion({
-            question: cleaned,
-            session_id: activeSessionId,
-            page_number: validPage,
-          });
+    let donePayload: AskResponse | null = null;
+    let streamError: string | null = null;
 
-      setQuestion("");
+    const onEvent = (event: RagStreamEvent) => {
+      if (event.type === "meta") {
+        setLastMeta({
+          usedLlm: event.used_llm,
+          insufficient: event.insufficient_context,
+          modelName: event.model_name,
+        });
+        setStreamingStatus(
+          event.insufficient_context
+            ? "No sufficiently relevant passages found."
+            : `Generating with ${event.model_name ?? "Ollama"}...`,
+        );
+      } else if (event.type === "token") {
+        setStreamingAnswer((prev) => prev + event.content);
+      } else if (event.type === "done") {
+        donePayload = event;
+      } else if (event.type === "error") {
+        streamError = event.detail;
+      }
+    };
+
+    try {
+      if (scopedDocumentId) {
+        await askDocumentQuestionStream(
+          scopedDocumentId,
+          {
+            question: cleaned,
+            session_id: activeSessionId,
+            page_number: validPage,
+          },
+          { signal: controller.signal, onEvent },
+        );
+      } else {
+        await askQuestionStream(
+          {
+            question: cleaned,
+            session_id: activeSessionId,
+            page_number: validPage,
+          },
+          { signal: controller.signal, onEvent },
+        );
+      }
+
+      if (streamError) {
+        setQuestion(cleaned);
+        setError(streamError);
+        return;
+      }
+
+      if (!donePayload) {
+        setQuestion(cleaned);
+        setError("Stream ended unexpectedly before completion. Message was not saved.");
+        return;
+      }
+
+      const res: AskResponse = donePayload;
       setLastMeta({
         usedLlm: res.used_llm,
         insufficient: res.insufficient_context,
@@ -186,13 +260,24 @@ export function ChatView({
         return [updated, ...prev.filter((s) => s.id !== res.session_id)];
       });
     } catch (err) {
-      setError(
-        err instanceof ApiError
-          ? err.detail
-          : "Unable to get an answer. Check that Ollama and the backend are running.",
-      );
+      if (err instanceof DOMException && err.name === "AbortError") {
+        setQuestion(cleaned);
+        setNotice("Generation stopped. The partial response was not saved.");
+      } else {
+        setQuestion(cleaned);
+        setError(
+          err instanceof ApiError
+            ? err.detail
+            : "Unable to get an answer. Check that Ollama and the backend are running.",
+        );
+      }
     } finally {
+      inFlightRef.current = false;
+      abortRef.current = null;
       setSending(false);
+      setStreamingQuestion(null);
+      setStreamingAnswer("");
+      setStreamingStatus(null);
     }
   };
 
@@ -274,6 +359,15 @@ export function ChatView({
           )}
         </div>
 
+        {notice && (
+          <div className="alert alert-warn" style={{ marginBottom: 12 }}>
+            <span>{notice}</span>
+            <button type="button" className="btn btn-sm" onClick={() => setNotice(null)}>
+              Dismiss
+            </button>
+          </div>
+        )}
+
         {error && (
           <div className="alert alert-error" style={{ marginBottom: 12 }}>
             <span>{error}</span>
@@ -286,7 +380,7 @@ export function ChatView({
         <div className="chat-thread" aria-live="polite">
           {loadingMessages ? (
             <div className="empty-state">Loading conversation...</div>
-          ) : messages.length === 0 ? (
+          ) : messages.length === 0 && !sending ? (
             <div className="empty-state">
               <strong>Ask a question about your documents</strong>
               Questions outside the indexed content are refused without calling Ollama.
@@ -346,12 +440,26 @@ export function ChatView({
             })
           )}
           {sending && (
-            <div className="message message-assistant">
-              <div className="message-role">DocuMind</div>
-              <p className="message-body" style={{ color: "var(--text-muted)" }}>
-                Retrieving relevant passages and generating a grounded answer...
-              </p>
-            </div>
+            <>
+              {streamingQuestion && (
+                <div className="message message-user">
+                  <div className="message-role">You</div>
+                  <p className="message-body">{streamingQuestion}</p>
+                </div>
+              )}
+              <div className="message message-assistant">
+                <div className="message-role">
+                  <span>DocuMind</span>
+                  <span className="badge badge-neutral">Streaming</span>
+                </div>
+                <p
+                  className="message-body"
+                  style={streamingAnswer ? undefined : { color: "var(--text-muted)" }}
+                >
+                  {streamingAnswer || streamingStatus || "Generating response..."}
+                </p>
+              </div>
+            </>
           )}
         </div>
 
@@ -406,13 +514,24 @@ export function ChatView({
                 }}
               />
             </div>
-            <button
-              type="submit"
-              className="btn btn-primary"
-              disabled={sending || !question.trim()}
-            >
-              {sending ? "Thinking..." : "Send"}
-            </button>
+            <div className="row-actions">
+              {sending && (
+                <button
+                  type="button"
+                  className="btn btn-danger"
+                  onClick={handleStop}
+                >
+                  Stop Generation
+                </button>
+              )}
+              <button
+                type="submit"
+                className="btn btn-primary"
+                disabled={sending || !question.trim()}
+              >
+                {sending ? "Generating..." : "Send"}
+              </button>
+            </div>
           </div>
         </form>
       </section>

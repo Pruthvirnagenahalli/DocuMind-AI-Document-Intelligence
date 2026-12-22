@@ -4,10 +4,18 @@ import logging
 from uuid import UUID
 
 import anyio
-from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
+from fastapi.responses import StreamingResponse
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from backend.app.api.streaming import (
+    STREAM_END,
+    close_stream_iterator,
+    format_ndjson,
+    llm_error_code,
+    next_stream_chunk,
+)
 from backend.app.core.config import get_settings
 from backend.app.database.session import get_db
 from backend.app.models import ChatMessage, ChatSession, Document
@@ -35,9 +43,11 @@ from backend.app.services.llm_service import (
 )
 from backend.app.services.rag_service import (
     INSUFFICIENT_CONTEXT_ANSWER,
+    RetrievedContext,
     generate_grounded_answer,
     hydrate_context_from_db,
     search_vector_hits,
+    stream_grounded_answer,
 )
 from backend.app.services.vector_store import (
     ChromaVectorStore,
@@ -70,7 +80,7 @@ def _load_recent_history(
     return [{"role": msg.role, "content": msg.content} for msg in recent]
 
 
-async def execute_rag_ask(
+async def _prepare_rag_context(
     *,
     question: str,
     session_id: UUID | None,
@@ -80,14 +90,8 @@ async def execute_rag_ask(
     db: Session,
     embedding_service: EmbeddingBackend,
     vector_store: ChromaVectorStore,
-    llm_service: LLMBackend,
-) -> AskResponse:
-    """
-    Shared RAG orchestration helper for `/api/chat/ask` and
-    `/api/documents/{document_id}/ask`.
-
-    Keeps all SQLAlchemy Session operations strictly on the request thread.
-    """
+) -> tuple[str, ChatSession | None, UUID | None, list[dict[str, str]], RetrievedContext]:
+    """Validate inputs, load history, retrieve hits, and hydrate PostgreSQL sources."""
     cleaned_question = question.strip()
     if not cleaned_question:
         raise HTTPException(status_code=400, detail="Question must not be empty.")
@@ -95,11 +99,9 @@ async def execute_rag_ask(
     settings = get_settings()
     resolved_top_k = top_k or settings.rag_top_k
 
-    # Validate explicit document scope
     if document_id is not None and db.get(Document, document_id) is None:
         raise HTTPException(status_code=404, detail="Document not found.")
 
-    # Resolve or validate existing chat session
     chat_session: ChatSession | None = None
     history_messages: list[dict[str, str]] = []
     if session_id is not None:
@@ -114,7 +116,6 @@ async def execute_rag_ask(
             settings.rag_max_history_messages,
         )
 
-    # Step 1: Retrieve candidate chunks off the event loop (no DB access)
     try:
         hits = await anyio.to_thread.run_sync(
             partial(
@@ -131,47 +132,28 @@ async def execute_rag_ask(
         logger.exception("RAG retrieval failed.")
         raise HTTPException(status_code=503, detail=str(error))
 
-    # Step 2: Hydrate & verify chunks from PostgreSQL (request thread only)
     retrieved = hydrate_context_from_db(
         db,
         hits,
         max_context_chars=settings.rag_max_context_chars,
         min_score=settings.rag_min_score,
     )
+    return cleaned_question, chat_session, document_id, history_messages, retrieved
 
-    # Step 3: Short-circuit empty retrieval without calling Ollama
-    if not retrieved.citations:
-        answer = INSUFFICIENT_CONTEXT_ANSWER
-        citations_data: list[dict] = []
-        used_llm = False
-        insufficient_context = True
-        model_name: str | None = None
-    else:
-        # Step 4: Generate grounded answer off the event loop (no DB access)
-        try:
-            answer = await anyio.to_thread.run_sync(
-                partial(
-                    generate_grounded_answer,
-                    cleaned_question,
-                    retrieved.context_text,
-                    history_messages,
-                    llm_service,
-                    num_predict=settings.ollama_rag_num_predict,
-                )
-            )
-        except LLMTimeoutError as error:
-            logger.warning("LLM generation timed out: %s", error)
-            raise HTTPException(status_code=504, detail=str(error))
-        except (LLMUnavailableError, LLMModelNotFoundError, LLMError) as error:
-            logger.warning("LLM generation failed: %s", error)
-            raise HTTPException(status_code=503, detail=str(error))
 
-        citations_data = retrieved.citations
-        used_llm = True
-        insufficient_context = False
-        model_name = llm_service.model_name
-
-    # Step 5: Persist session (if new) + user & assistant messages atomically
+def _persist_rag_exchange(
+    *,
+    db: Session,
+    chat_session: ChatSession | None,
+    document_id: UUID | None,
+    cleaned_question: str,
+    answer: str,
+    citations_data: list[dict],
+    used_llm: bool,
+    insufficient_context: bool,
+    model_name: str | None,
+) -> AskResponse:
+    """Persist session (if new) plus monotonically ordered user/assistant messages."""
     now = datetime.now(timezone.utc)
     if chat_session is None:
         chat_session = ChatSession(
@@ -227,6 +209,243 @@ async def execute_rag_ask(
     )
 
 
+async def execute_rag_ask(
+    *,
+    question: str,
+    session_id: UUID | None,
+    document_id: UUID | None,
+    page_number: int | None,
+    top_k: int | None,
+    db: Session,
+    embedding_service: EmbeddingBackend,
+    vector_store: ChromaVectorStore,
+    llm_service: LLMBackend,
+) -> AskResponse:
+    """
+    Shared non-streaming RAG helper for `/api/chat/ask` and
+    `/api/documents/{document_id}/ask`.
+    """
+    settings = get_settings()
+    (
+        cleaned_question,
+        chat_session,
+        resolved_document_id,
+        history_messages,
+        retrieved,
+    ) = await _prepare_rag_context(
+        question=question,
+        session_id=session_id,
+        document_id=document_id,
+        page_number=page_number,
+        top_k=top_k,
+        db=db,
+        embedding_service=embedding_service,
+        vector_store=vector_store,
+    )
+
+    if not retrieved.citations:
+        answer = INSUFFICIENT_CONTEXT_ANSWER
+        citations_data: list[dict] = []
+        used_llm = False
+        insufficient_context = True
+        model_name: str | None = None
+    else:
+        try:
+            answer = await anyio.to_thread.run_sync(
+                partial(
+                    generate_grounded_answer,
+                    cleaned_question,
+                    retrieved.context_text,
+                    history_messages,
+                    llm_service,
+                    num_predict=settings.ollama_rag_num_predict,
+                )
+            )
+        except LLMTimeoutError as error:
+            logger.warning("LLM generation timed out: %s", error)
+            raise HTTPException(status_code=504, detail=str(error))
+        except (LLMUnavailableError, LLMModelNotFoundError, LLMError) as error:
+            logger.warning("LLM generation failed: %s", error)
+            raise HTTPException(status_code=503, detail=str(error))
+
+        citations_data = retrieved.citations
+        used_llm = True
+        insufficient_context = False
+        model_name = llm_service.model_name
+
+    return _persist_rag_exchange(
+        db=db,
+        chat_session=chat_session,
+        document_id=resolved_document_id,
+        cleaned_question=cleaned_question,
+        answer=answer,
+        citations_data=citations_data,
+        used_llm=used_llm,
+        insufficient_context=insufficient_context,
+        model_name=model_name,
+    )
+
+
+async def stream_rag_ask(
+    *,
+    request: Request,
+    question: str,
+    session_id: UUID | None,
+    document_id: UUID | None,
+    page_number: int | None,
+    top_k: int | None,
+    db: Session,
+    embedding_service: EmbeddingBackend,
+    vector_store: ChromaVectorStore,
+    llm_service: LLMBackend,
+) -> StreamingResponse:
+    """Shared NDJSON streaming RAG helper for `/ask/stream` endpoints."""
+    settings = get_settings()
+    (
+        cleaned_question,
+        chat_session,
+        resolved_document_id,
+        history_messages,
+        retrieved,
+    ) = await _prepare_rag_context(
+        question=question,
+        session_id=session_id,
+        document_id=document_id,
+        page_number=page_number,
+        top_k=top_k,
+        db=db,
+        embedding_service=embedding_service,
+        vector_store=vector_store,
+    )
+
+    async def event_stream():
+        # Insufficient-context short-circuit: never call Ollama.
+        if not retrieved.citations:
+            yield format_ndjson(
+                {
+                    "type": "meta",
+                    "citations": [],
+                    "used_llm": False,
+                    "insufficient_context": True,
+                    "model_name": None,
+                }
+            )
+            yield format_ndjson(
+                {"type": "token", "content": INSUFFICIENT_CONTEXT_ANSWER}
+            )
+            saved = _persist_rag_exchange(
+                db=db,
+                chat_session=chat_session,
+                document_id=resolved_document_id,
+                cleaned_question=cleaned_question,
+                answer=INSUFFICIENT_CONTEXT_ANSWER,
+                citations_data=[],
+                used_llm=False,
+                insufficient_context=True,
+                model_name=None,
+            )
+            yield format_ndjson(
+                {"type": "done", **saved.model_dump(mode="json")}
+            )
+            return
+
+        yield format_ndjson(
+            {
+                "type": "meta",
+                "citations": retrieved.citations,
+                "used_llm": True,
+                "insufficient_context": False,
+                "model_name": llm_service.model_name,
+            }
+        )
+
+        stream_iter = stream_grounded_answer(
+            cleaned_question,
+            retrieved.context_text,
+            history_messages,
+            llm_service,
+            num_predict=settings.ollama_rag_num_predict,
+        )
+        parts: list[str] = []
+        completed = False
+
+        try:
+            while True:
+                if await request.is_disconnected():
+                    logger.info("Client disconnected during RAG stream; aborting.")
+                    return
+
+                chunk = await anyio.to_thread.run_sync(next_stream_chunk, stream_iter)
+                if chunk is STREAM_END:
+                    completed = True
+                    break
+
+                assert isinstance(chunk, str)
+                parts.append(chunk)
+                yield format_ndjson({"type": "token", "content": chunk})
+        except LLMError as error:
+            logger.warning("RAG streaming error: %s", error)
+            yield format_ndjson(
+                {
+                    "type": "error",
+                    "code": llm_error_code(error),
+                    "detail": str(error),
+                }
+            )
+            return
+        except anyio.get_cancelled_exc_class():
+            logger.info("RAG stream cancelled by client.")
+            raise
+        except Exception:
+            logger.exception("Unexpected error during RAG streaming.")
+            yield format_ndjson(
+                {
+                    "type": "error",
+                    "code": "llm_error",
+                    "detail": "An unexpected error occurred while generating the answer.",
+                }
+            )
+            return
+        finally:
+            await anyio.to_thread.run_sync(close_stream_iterator, stream_iter)
+
+        if not completed:
+            return
+
+        full_answer = "".join(parts).strip()
+        if not full_answer:
+            yield format_ndjson(
+                {
+                    "type": "error",
+                    "code": "llm_error",
+                    "detail": "Ollama returned an empty response.",
+                }
+            )
+            return
+
+        saved = _persist_rag_exchange(
+            db=db,
+            chat_session=chat_session,
+            document_id=resolved_document_id,
+            cleaned_question=cleaned_question,
+            answer=full_answer,
+            citations_data=retrieved.citations,
+            used_llm=True,
+            insufficient_context=False,
+            model_name=llm_service.model_name,
+        )
+        yield format_ndjson({"type": "done", **saved.model_dump(mode="json")})
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="application/x-ndjson",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
 @router.post("/ask", response_model=AskResponse)
 async def ask_question(
     payload: AskRequest,
@@ -237,6 +456,30 @@ async def ask_question(
 ):
     """Answer a question strictly grounded in indexed documents with citations."""
     return await execute_rag_ask(
+        question=payload.question,
+        session_id=payload.session_id,
+        document_id=payload.document_id,
+        page_number=payload.page_number,
+        top_k=payload.top_k,
+        db=db,
+        embedding_service=embedding_service,
+        vector_store=vector_store,
+        llm_service=llm_service,
+    )
+
+
+@router.post("/ask/stream")
+async def ask_question_stream(
+    request: Request,
+    payload: AskRequest,
+    db: Session = Depends(get_db),
+    embedding_service: EmbeddingBackend = Depends(get_embedding_service),
+    vector_store: ChromaVectorStore = Depends(get_vector_store),
+    llm_service: LLMBackend = Depends(get_llm_service),
+):
+    """Stream a grounded RAG answer as NDJSON events."""
+    return await stream_rag_ask(
+        request=request,
         question=payload.question,
         session_id=payload.session_id,
         document_id=payload.document_id,

@@ -44,6 +44,20 @@ class FakeLLMService:
         self.calls.append(list(messages))
         return self.next_response
 
+    def stream_chat(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        temperature: float | None = None,
+        num_ctx: int | None = None,
+        num_predict: int | None = None,
+    ):
+        self.calls.append(list(messages))
+        words = self.next_response.split(" ")
+        for idx, word in enumerate(words):
+            suffix = " " if idx < len(words) - 1 else ""
+            yield word + suffix
+
     def check_health(self) -> LLMHealthStatus:
         return LLMHealthStatus(
             ok=True,
