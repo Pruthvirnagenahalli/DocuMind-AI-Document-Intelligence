@@ -82,7 +82,7 @@ def hydrate_context_from_db(
     hits: list[VectorSearchHit],
     *,
     max_context_chars: int,
-    min_score: float = 0.0,
+    min_score: float = 0.58,
 ) -> RetrievedContext:
     """
     Verify vector hits against PostgreSQL (source of truth), filter by minimum

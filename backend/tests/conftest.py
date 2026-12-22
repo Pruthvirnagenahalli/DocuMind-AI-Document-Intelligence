@@ -11,6 +11,7 @@ from sqlalchemy import create_engine, event
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
+from backend.app.core.config import get_settings
 from backend.app.database.base import Base
 from backend.app.database.session import get_db
 from backend.app.main import app
@@ -142,8 +143,14 @@ def client(
     fake_embedding_service: FakeEmbeddingService,
     vector_store: ChromaVectorStore,
     fake_llm_service: FakeLLMService,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> Generator[TestClient, None, None]:
     """Provide a FastAPI TestClient wired to isolated DB, embeddings, vector store, and LLM."""
+    # FakeEmbeddingService uses simple token-hash vectors whose cosine scores are
+    # lower than real BAAI/bge-small-en-v1.5 vectors; tests asserting threshold
+    # calibration explicitly exercise the production default (0.58).
+    monkeypatch.setenv("RAG_MIN_SCORE", "0.0")
+    get_settings.cache_clear()
 
     def _override_get_db() -> Generator[Session, None, None]:
         try:
@@ -160,3 +167,4 @@ def client(
         yield TestClient(app)
     finally:
         app.dependency_overrides.clear()
+        get_settings.cache_clear()

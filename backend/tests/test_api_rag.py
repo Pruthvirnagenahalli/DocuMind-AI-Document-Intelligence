@@ -217,3 +217,195 @@ def test_summarize_endpoint_and_llm_health(client, db_session, fake_llm_service)
     bad_health = client.get("/health/llm")
     assert bad_health.status_code == 503
     assert bad_health.json()["ollama"] == "unreachable"
+
+
+def test_default_relevance_threshold_value(monkeypatch):
+    """Verify the calibrated production default threshold is 0.58."""
+    from backend.app.core.config import get_settings
+
+    monkeypatch.delenv("RAG_MIN_SCORE", raising=False)
+    get_settings.cache_clear()
+    try:
+        assert get_settings().rag_min_score == 0.58
+    finally:
+        get_settings.cache_clear()
+
+
+def test_calibrated_threshold_positive_negative_and_borderline_queries(
+    client, db_session, fake_llm_service, monkeypatch
+):
+    """
+    Regression tests for insufficient-context detection using real measured
+    BAAI/bge-small-en-v1.5 cosine scores on the Greenfield Community Library PDF
+    under the production default threshold (0.58).
+    """
+    from backend.app.core.config import get_settings
+    from backend.app.models import Document, DocumentChunk
+    from backend.app.services.vector_store import VectorSearchHit, get_vector_store
+
+    monkeypatch.setenv("RAG_MIN_SCORE", "0.58")
+    get_settings.cache_clear()
+
+    doc = Document(
+        filename="documind_sample_test_document.pdf",
+        file_type=".pdf",
+        file_size_bytes=2048,
+        content_sha256="c" * 64,
+        extracted_text="Greenfield Community Library sample",
+        page_count=3,
+        chunk_count=3,
+        status="indexed",
+    )
+    db_session.add(doc)
+    db_session.flush()
+    c1 = DocumentChunk(
+        document_id=doc.id,
+        chunk_index=0,
+        page_number=1,
+        chunk_text="Project name: Greenfield Community Library Location: 18 Lake Road, Greenfield.",
+        word_count=12,
+    )
+    c2 = DocumentChunk(
+        document_id=doc.id,
+        chunk_index=1,
+        page_number=2,
+        chunk_text="Student membership costs Rs. 250 per year.",
+        word_count=7,
+    )
+    c3 = DocumentChunk(
+        document_id=doc.id,
+        chunk_index=2,
+        page_number=3,
+        chunk_text="A beginner computer skills workshop takes place every Wednesday from 3:00 PM to 4:00 PM.",
+        word_count=15,
+    )
+    db_session.add_all([c1, c2, c3])
+    db_session.commit()
+
+    # Exact cosine similarity scores measured against real BAAI/bge-small-en-v1.5
+    score_table = {
+        "How much does student membership cost?": [(c2, 0.7883), (c3, 0.5616), (c1, 0.4227)],
+        "When does the computer workshop take place?": [(c3, 0.6567), (c1, 0.5078), (c2, 0.4122)],
+        "Who is the president of the United States?": [(c1, 0.3891), (c2, 0.3433), (c3, 0.3200)],
+        "What are the hotel check-in hours?": [(c1, 0.5620), (c3, 0.5326), (c2, 0.4348)],
+    }
+    captured_query: dict[str, str] = {}
+
+    class _ScoreTableEmbedder:
+        model_name = "BAAI/bge-small-en-v1.5"
+        dimension = 384
+
+        def embed_documents(self, texts):
+            return [[0.0] * 384 for _ in texts]
+
+        def embed_query(self, query):
+            captured_query["value"] = query
+            return [0.0] * 384
+
+    class _ScoreTableVectorStore:
+        collection_name = "calibrated_test"
+
+        def similarity_search(self, query_embedding, top_k=5, document_id=None, page_number=None):
+            rows = score_table[captured_query["value"]]
+            hits = []
+            for chunk, score in rows:
+                if document_id is not None and chunk.document_id != document_id:
+                    continue
+                if page_number is not None and chunk.page_number != page_number:
+                    continue
+                hits.append(
+                    VectorSearchHit(
+                        chunk_id=chunk.id,
+                        document_id=chunk.document_id,
+                        chunk_index=chunk.chunk_index,
+                        page_number=chunk.page_number,
+                        filename=doc.filename,
+                        file_type=doc.file_type,
+                        chunk_text=chunk.chunk_text,
+                        score=score,
+                        distance=1.0 - score,
+                    )
+                )
+            return hits[:top_k]
+
+    from backend.app.services.embedding_service import get_embedding_service
+
+    app.dependency_overrides[get_embedding_service] = lambda: _ScoreTableEmbedder()
+    app.dependency_overrides[get_vector_store] = lambda: _ScoreTableVectorStore()
+
+    # A. Relevant: student membership cost -> page 2 only, LLM called
+    fake_llm_service.calls.clear()
+    fake_llm_service.next_response = "Student membership costs ₹250 per year [Source 1]."
+    resp_a = client.post(
+        f"/api/documents/{doc.id}/ask",
+        json={"question": "How much does student membership cost?", "top_k": 3},
+    )
+    assert resp_a.status_code == 200
+    data_a = resp_a.json()
+    assert data_a["insufficient_context"] is False
+    assert data_a["used_llm"] is True
+    assert "₹250 per year" in data_a["answer"]
+    assert [c["page_number"] for c in data_a["citations"]] == [2]
+    assert len(fake_llm_service.calls) == 1
+
+    # B. Relevant: computer workshop -> page 3 only, LLM called
+    fake_llm_service.calls.clear()
+    fake_llm_service.next_response = "The workshop takes place Wednesday, 3 PM–4 PM [Source 1]."
+    resp_b = client.post(
+        f"/api/documents/{doc.id}/ask",
+        json={"question": "When does the computer workshop take place?", "top_k": 3},
+    )
+    assert resp_b.status_code == 200
+    data_b = resp_b.json()
+    assert data_b["insufficient_context"] is False
+    assert data_b["used_llm"] is True
+    assert "Wednesday, 3 PM–4 PM" in data_b["answer"]
+    assert [c["page_number"] for c in data_b["citations"]] == [3]
+    assert len(fake_llm_service.calls) == 1
+
+    # B2. Page filter preserved: asking workshop scoped to page 2 rejects page 2 (0.4122 < 0.58)
+    fake_llm_service.calls.clear()
+    resp_b_filtered = client.post(
+        f"/api/documents/{doc.id}/ask",
+        json={
+            "question": "When does the computer workshop take place?",
+            "page_number": 2,
+            "top_k": 3,
+        },
+    )
+    assert resp_b_filtered.status_code == 200
+    assert resp_b_filtered.json()["insufficient_context"] is True
+    assert resp_b_filtered.json()["used_llm"] is False
+    assert resp_b_filtered.json()["citations"] == []
+    assert len(fake_llm_service.calls) == 0
+
+    # C. Unrelated: US President -> rejected before LLM call, zero citations, no [Source N]
+    fake_llm_service.calls.clear()
+    resp_c = client.post(
+        f"/api/documents/{doc.id}/ask",
+        json={"question": "Who is the president of the United States?", "top_k": 3},
+    )
+    assert resp_c.status_code == 200
+    data_c = resp_c.json()
+    assert data_c["insufficient_context"] is True
+    assert data_c["used_llm"] is False
+    assert data_c["model_name"] is None
+    assert data_c["citations"] == []
+    assert "[Source" not in data_c["answer"]
+    assert len(fake_llm_service.calls) == 0
+
+    # D. Borderline weak similarity (0.5620 < 0.58) -> rejected before LLM call
+    fake_llm_service.calls.clear()
+    resp_d = client.post(
+        f"/api/documents/{doc.id}/ask",
+        json={"question": "What are the hotel check-in hours?", "top_k": 3},
+    )
+    assert resp_d.status_code == 200
+    data_d = resp_d.json()
+    assert data_d["insufficient_context"] is True
+    assert data_d["used_llm"] is False
+    assert data_d["citations"] == []
+    assert "[Source" not in data_d["answer"]
+    assert len(fake_llm_service.calls) == 0
+
+    get_settings.cache_clear()

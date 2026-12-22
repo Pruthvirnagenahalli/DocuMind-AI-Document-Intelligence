@@ -65,7 +65,7 @@ class Settings(BaseSettings):
     rag_top_k: int = Field(default=5, ge=1, le=20)
     rag_max_context_chars: int = Field(default=8000, ge=500)
     rag_max_history_messages: int = Field(default=6, ge=0, le=30)
-    rag_min_score: float = Field(default=0.0, ge=-1.0, le=1.0)
+    rag_min_score: float = Field(default=0.58, ge=-1.0, le=1.0)
     summary_max_context_chars: int = Field(default=12000, ge=500)
 
     @property
