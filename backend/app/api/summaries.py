@@ -98,6 +98,7 @@ async def summarize_document(
                 payload.summary_type,
                 llm_service,
                 max_context_chars=settings.summary_max_context_chars,
+                num_predict=settings.ollama_summary_num_predict,
             )
         )
     except LLMTimeoutError as error:

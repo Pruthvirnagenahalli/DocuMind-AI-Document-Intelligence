@@ -8,7 +8,7 @@ from uuid import UUID
 import anyio
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Response, UploadFile, status
 from sqlalchemy import func, select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, defer
 
 from backend.app.api.chat import execute_rag_ask
 from backend.app.core.config import get_settings
@@ -299,6 +299,7 @@ def list_documents(
     total = db.scalar(select(func.count()).select_from(Document)) or 0
     documents = db.scalars(
         select(Document)
+        .options(defer(Document.extracted_text))
         .order_by(Document.created_at.desc(), Document.id.desc())
         .offset(skip)
         .limit(limit)

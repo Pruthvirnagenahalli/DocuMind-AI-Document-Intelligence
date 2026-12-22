@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import {
   ApiError,
   askDocumentQuestion,
@@ -40,6 +40,7 @@ export function ChatView({
     insufficient: boolean;
     modelName: string | null;
   } | null>(null);
+  const skipNextFetchRef = useRef<string | null>(null);
 
   const loadSessions = async () => {
     setLoadingSessions(true);
@@ -60,6 +61,12 @@ export function ChatView({
   useEffect(() => {
     if (!activeSessionId) {
       setMessages([]);
+      return;
+    }
+
+    // Avoid redundant fetch when messages were just appended locally from /ask.
+    if (skipNextFetchRef.current === activeSessionId) {
+      skipNextFetchRef.current = null;
       return;
     }
 
@@ -135,10 +142,49 @@ export function ChatView({
         modelName: res.model_name,
       });
 
-      const updatedMessages = await listChatMessages(res.session_id);
-      setMessages(updatedMessages);
-      setActiveSessionId(res.session_id);
-      await loadSessions();
+      const nowIso = new Date().toISOString();
+      const assistantIso = new Date(Date.now() + 1).toISOString();
+      const newPair: ChatMessageResponse[] = [
+        {
+          id: res.user_message_id,
+          session_id: res.session_id,
+          role: "user",
+          content: res.question,
+          citations: null,
+          created_at: nowIso,
+        },
+        {
+          id: res.assistant_message_id,
+          session_id: res.session_id,
+          role: "assistant",
+          content: res.answer,
+          citations: res.citations,
+          created_at: assistantIso,
+        },
+      ];
+
+      setMessages((prev) =>
+        activeSessionId === res.session_id ? [...prev, ...newPair] : newPair,
+      );
+
+      if (activeSessionId !== res.session_id) {
+        skipNextFetchRef.current = res.session_id;
+        setActiveSessionId(res.session_id);
+      }
+
+      setSessions((prev) => {
+        const existing = prev.find((s) => s.id === res.session_id);
+        const updated: ChatSessionResponse = existing
+          ? { ...existing, updated_at: assistantIso }
+          : {
+              id: res.session_id,
+              document_id: scopedDocumentId,
+              title: res.question.slice(0, 80),
+              created_at: nowIso,
+              updated_at: assistantIso,
+            };
+        return [updated, ...prev.filter((s) => s.id !== res.session_id)];
+      });
     } catch (err) {
       setError(
         err instanceof ApiError
@@ -180,6 +226,7 @@ export function ChatView({
                   type="button"
                   className="session-btn"
                   onClick={() => {
+                    skipNextFetchRef.current = null;
                     setActiveSessionId(session.id);
                     onChangeScopedDocument(session.document_id);
                     setLastMeta(null);

@@ -50,6 +50,7 @@ class LLMBackend(Protocol):
         *,
         temperature: float | None = None,
         num_ctx: int | None = None,
+        num_predict: int | None = None,
     ) -> str: ...
 
     def check_health(self) -> LLMHealthStatus: ...
@@ -75,6 +76,7 @@ class OllamaService:
         health_timeout_seconds: float | None = None,
         num_ctx: int | None = None,
         temperature: float | None = None,
+        keep_alive: str | None = None,
         transport: httpx.BaseTransport | None = None,
     ) -> None:
         settings = get_settings()
@@ -92,7 +94,12 @@ class OllamaService:
         self._temperature = (
             settings.ollama_temperature if temperature is None else temperature
         )
+        self._keep_alive = (
+            settings.ollama_keep_alive if keep_alive is None else keep_alive
+        )
         self._transport = transport
+        self._client_lock = threading.Lock()
+        self._client: httpx.Client | None = None
 
     @property
     def model_name(self) -> str:
@@ -102,18 +109,37 @@ class OllamaService:
     def base_url(self) -> str:
         return self._base_url
 
-    def _create_client(self, timeout: float) -> httpx.Client:
-        return httpx.Client(
-            base_url=self._base_url,
-            timeout=timeout,
-            transport=self._transport,
-        )
+    @property
+    def keep_alive(self) -> str:
+        return self._keep_alive
+
+    def _get_client(self) -> httpx.Client:
+        """Return a lazily initialized, reusable pooled httpx.Client."""
+        if self._client is None or self._client.is_closed:
+            with self._client_lock:
+                if self._client is None or self._client.is_closed:
+                    self._client = httpx.Client(
+                        base_url=self._base_url,
+                        timeout=self._timeout_seconds,
+                        transport=self._transport,
+                    )
+        return self._client
+
+    def close(self) -> None:
+        """Close the underlying pooled httpx.Client."""
+        with self._client_lock:
+            if self._client is not None:
+                if not self._client.is_closed:
+                    self._client.close()
+                self._client = None
 
     def list_models(self) -> list[str]:
         """Return installed model names from Ollama GET /api/tags."""
         try:
-            with self._create_client(self._health_timeout_seconds) as client:
-                response = client.get("/api/tags")
+            response = self._get_client().get(
+                "/api/tags",
+                timeout=self._health_timeout_seconds,
+            )
         except httpx.TimeoutException as error:
             raise LLMTimeoutError("Ollama server timed out while listing models.") from error
         except httpx.ConnectError as error:
@@ -191,24 +217,33 @@ class OllamaService:
         *,
         temperature: float | None = None,
         num_ctx: int | None = None,
+        num_predict: int | None = None,
     ) -> str:
         """Send a non-streaming chat completion request to Ollama POST /api/chat."""
         if not messages:
             raise ValueError("Chat messages must not be empty.")
 
+        options: dict[str, int | float] = {
+            "temperature": self._temperature if temperature is None else temperature,
+            "num_ctx": self._num_ctx if num_ctx is None else num_ctx,
+        }
+        if num_predict is not None:
+            options["num_predict"] = num_predict
+
         payload = {
             "model": self._model_name,
             "messages": messages,
             "stream": False,
-            "options": {
-                "temperature": self._temperature if temperature is None else temperature,
-                "num_ctx": self._num_ctx if num_ctx is None else num_ctx,
-            },
+            "keep_alive": self._keep_alive,
+            "options": options,
         }
 
         try:
-            with self._create_client(self._timeout_seconds) as client:
-                response = client.post("/api/chat", json=payload)
+            response = self._get_client().post(
+                "/api/chat",
+                json=payload,
+                timeout=self._timeout_seconds,
+            )
         except httpx.TimeoutException as error:
             logger.warning("Ollama chat request timed out for model %s", self._model_name)
             raise LLMTimeoutError(
@@ -272,7 +307,9 @@ def get_llm_service() -> LLMBackend:
 
 
 def reset_llm_service() -> None:
-    """Clear the cached LLM service singleton (useful for tests/shutdown)."""
+    """Close and clear the cached LLM service singleton (useful for tests/shutdown)."""
     global _llm_service
     with _llm_lock:
-        _llm_service = None
+        if _llm_service is not None:
+            _llm_service.close()
+            _llm_service = None

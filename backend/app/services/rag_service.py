@@ -185,6 +185,8 @@ def generate_grounded_answer(
     context_text: str,
     history_messages: list[dict[str, str]],
     llm_service: LLMBackend,
+    *,
+    num_predict: int | None = None,
 ) -> str:
     """Thread-safe grounded answer generation via the configured LLM backend."""
     messages = build_rag_messages(
@@ -192,7 +194,7 @@ def generate_grounded_answer(
         context_text=context_text,
         history_messages=history_messages,
     )
-    return llm_service.chat(messages)
+    return llm_service.chat(messages, num_predict=num_predict)
 
 
 def generate_document_summary(
@@ -201,7 +203,8 @@ def generate_document_summary(
     summary_type: str,
     llm_service: LLMBackend,
     *,
-    max_context_chars: int = 12000,
+    max_context_chars: int = 6000,
+    num_predict: int | None = None,
 ) -> str:
     """Thread-safe grounded document summarization via the configured LLM backend."""
     instruction = SUMMARY_INSTRUCTIONS.get(summary_type, SUMMARY_INSTRUCTIONS["brief"])
@@ -220,4 +223,4 @@ def generate_document_summary(
             ),
         },
     ]
-    return llm_service.chat(messages)
+    return llm_service.chat(messages, num_predict=num_predict)

@@ -175,10 +175,6 @@ class ChromaVectorStore:
         collection = self._get_collection()
 
         try:
-            total = collection.count()
-            if total == 0:
-                return []
-
             filters: list[dict[str, Any]] = []
             if document_id is not None:
                 filters.append({"document_id": str(document_id)})
@@ -193,16 +189,15 @@ class ChromaVectorStore:
 
             raw = collection.query(
                 query_embeddings=[query_embedding],
-                n_results=min(top_k, total),
+                n_results=top_k,
                 where=where,
-                include=["documents", "metadatas", "distances"],
+                include=["metadatas", "distances"],
             )
         except Exception as error:
             logger.exception("ChromaDB similarity search failed.")
             raise VectorStoreError(f"Vector search failed: {error}") from error
 
         ids_batch = raw.get("ids") or [[]]
-        docs_batch = raw.get("documents") or [[]]
         meta_batch = raw.get("metadatas") or [[]]
         dist_batch = raw.get("distances") or [[]]
 
@@ -218,7 +213,7 @@ class ChromaVectorStore:
                     page_number=int(metadata["page_number"]),
                     filename=str(metadata.get("filename", "")),
                     file_type=str(metadata.get("file_type", "")),
-                    chunk_text=str(docs_batch[0][idx] or ""),
+                    chunk_text="",
                     score=1.0 - distance,
                     distance=distance,
                 )

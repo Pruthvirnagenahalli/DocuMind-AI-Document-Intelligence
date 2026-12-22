@@ -150,11 +150,14 @@ async def execute_rag_ask(
         # Step 4: Generate grounded answer off the event loop (no DB access)
         try:
             answer = await anyio.to_thread.run_sync(
-                generate_grounded_answer,
-                cleaned_question,
-                retrieved.context_text,
-                history_messages,
-                llm_service,
+                partial(
+                    generate_grounded_answer,
+                    cleaned_question,
+                    retrieved.context_text,
+                    history_messages,
+                    llm_service,
+                    num_predict=settings.ollama_rag_num_predict,
+                )
             )
         except LLMTimeoutError as error:
             logger.warning("LLM generation timed out: %s", error)

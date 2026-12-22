@@ -39,6 +39,7 @@ class FakeLLMService:
         *,
         temperature: float | None = None,
         num_ctx: int | None = None,
+        num_predict: int | None = None,
     ) -> str:
         self.calls.append(list(messages))
         return self.next_response

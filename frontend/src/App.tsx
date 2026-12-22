@@ -55,8 +55,9 @@ export default function App() {
         const res = await listDocuments(targetSkip, PAGE_LIMIT);
         setDocuments(res.items);
         setTotalDocs(res.total);
-        if (inspectedDocId && !res.items.some((d) => d.id === inspectedDocId) && res.total === 0) {
+        if (res.total === 0) {
           setInspectedDocId(null);
+          setChatScopedDocId(null);
         }
       } catch (err) {
         setDocsError(
@@ -68,7 +69,7 @@ export default function App() {
         setDocsLoading(false);
       }
     },
-    [skip, inspectedDocId],
+    [skip],
   );
 
   useEffect(() => {

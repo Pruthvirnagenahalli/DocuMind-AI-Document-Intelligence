@@ -14,12 +14,13 @@ from backend.app.services.llm_service import (
 
 def _mock_service(handler, model_name: str = "llama3.2:3b") -> OllamaService:
     return OllamaService(
-        base_url="http://localhost:11434",
+        base_url="http://127.0.0.1:11434",
         model_name=model_name,
         timeout_seconds=10.0,
         health_timeout_seconds=2.0,
-        num_ctx=4096,
+        num_ctx=2048,
         temperature=0.1,
+        keep_alive="15m",
         transport=httpx.MockTransport(handler),
     )
 
@@ -69,14 +70,54 @@ def test_chat_sends_expected_payload_and_returns_content():
 
     svc = _mock_service(_handler)
     reply = svc.chat(
-        [{"role": "system", "content": "Rules"}, {"role": "user", "content": "Hi"}]
+        [{"role": "system", "content": "Rules"}, {"role": "user", "content": "Hi"}],
+        num_predict=256,
     )
 
     assert reply == "Cited answer [Source 1]."
     assert captured["path"] == "/api/chat"
     assert captured["body"]["model"] == "llama3.2:3b"
     assert captured["body"]["stream"] is False
-    assert captured["body"]["options"] == {"temperature": 0.1, "num_ctx": 4096}
+    assert captured["body"]["keep_alive"] == "15m"
+    assert captured["body"]["options"] == {
+        "temperature": 0.1,
+        "num_ctx": 2048,
+        "num_predict": 256,
+    }
+    svc.close()
+
+
+def test_default_ollama_settings_and_pooled_client_lifecycle(monkeypatch):
+    from backend.app.core.config import get_settings
+
+    monkeypatch.delenv("OLLAMA_BASE_URL", raising=False)
+    monkeypatch.delenv("OLLAMA_NUM_CTX", raising=False)
+    monkeypatch.delenv("OLLAMA_KEEP_ALIVE", raising=False)
+    monkeypatch.delenv("OLLAMA_RAG_NUM_PREDICT", raising=False)
+    monkeypatch.delenv("OLLAMA_SUMMARY_NUM_PREDICT", raising=False)
+    monkeypatch.delenv("SUMMARY_MAX_CONTEXT_CHARS", raising=False)
+    get_settings.cache_clear()
+    try:
+        settings = get_settings()
+        assert settings.ollama_base_url == "http://127.0.0.1:11434"
+        assert settings.ollama_num_ctx == 2048
+        assert settings.ollama_keep_alive == "15m"
+        assert settings.ollama_rag_num_predict == 256
+        assert settings.ollama_summary_num_predict == 384
+        assert settings.summary_max_context_chars == 6000
+    finally:
+        get_settings.cache_clear()
+
+    def _ok(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"models": [{"name": "llama3.2:3b"}]})
+
+    svc = _mock_service(_ok)
+    c1 = svc._get_client()
+    c2 = svc._get_client()
+    assert c1 is c2
+    assert not c1.is_closed
+    svc.close()
+    assert c1.is_closed
 
 
 def test_chat_error_mapping():

@@ -34,12 +34,30 @@ export function InspectorView({
   const [detail, setDetail] = useState<DocumentDetailResponse | null>(null);
   const [chunks, setChunks] = useState<DocumentChunkResponse[]>([]);
   const [pageFilter, setPageFilter] = useState<string>("");
+  const [debouncedPageFilter, setDebouncedPageFilter] = useState<string>("");
   const [summaries, setSummaries] = useState<SummaryResponse[]>([]);
   const [summaryType, setSummaryType] = useState<SummaryType>("brief");
   const [loading, setLoading] = useState(false);
+  const [loadingChunks, setLoadingChunks] = useState(false);
   const [generating, setGenerating] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  // Debounce page-filter input so typing does not fire a request per keystroke.
+  useEffect(() => {
+    const trimmed = pageFilter.trim();
+    if (!trimmed) {
+      setDebouncedPageFilter("");
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setDebouncedPageFilter(trimmed);
+    }, 250);
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [pageFilter]);
+
+  // Load document detail and summaries once per selected document.
   useEffect(() => {
     if (!selectedDocumentId) {
       setDetail(null);
@@ -52,19 +70,13 @@ export function InspectorView({
     setLoading(true);
     setError(null);
 
-    const parsedPage = pageFilter.trim() ? Number(pageFilter) : null;
-    const validPage =
-      parsedPage && Number.isInteger(parsedPage) && parsedPage > 0 ? parsedPage : null;
-
     Promise.all([
       getDocument(selectedDocumentId),
-      getDocumentChunks(selectedDocumentId, validPage),
       listSummaries(selectedDocumentId),
     ])
-      .then(([docData, chunkData, summaryData]) => {
+      .then(([docData, summaryData]) => {
         if (cancelled) return;
         setDetail(docData);
-        setChunks(chunkData);
         setSummaries(summaryData);
       })
       .catch((err) => {
@@ -78,7 +90,39 @@ export function InspectorView({
     return () => {
       cancelled = true;
     };
-  }, [selectedDocumentId, pageFilter]);
+  }, [selectedDocumentId]);
+
+  // Load chunks independently when document or debounced page filter changes.
+  useEffect(() => {
+    if (!selectedDocumentId) {
+      setChunks([]);
+      return;
+    }
+
+    let cancelled = false;
+    setLoadingChunks(true);
+
+    const parsedPage = debouncedPageFilter ? Number(debouncedPageFilter) : null;
+    const validPage =
+      parsedPage && Number.isInteger(parsedPage) && parsedPage > 0 ? parsedPage : null;
+
+    getDocumentChunks(selectedDocumentId, validPage)
+      .then((chunkData) => {
+        if (!cancelled) setChunks(chunkData);
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setError(err instanceof ApiError ? err.detail : "Failed to load chunks.");
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingChunks(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedDocumentId, debouncedPageFilter]);
 
   const handleGenerateSummary = async () => {
     if (!selectedDocumentId) return;
@@ -244,7 +288,9 @@ export function InspectorView({
                 )}
               </div>
 
-              {chunks.length === 0 ? (
+              {loadingChunks ? (
+                <div className="empty-state">Loading chunks...</div>
+              ) : chunks.length === 0 ? (
                 <div className="empty-state">No chunks match the selected page.</div>
               ) : (
                 chunks.map((chunk) => (
