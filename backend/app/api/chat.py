@@ -1,11 +1,11 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from functools import partial
 import logging
 from uuid import UUID
 
 import anyio
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from backend.app.core.config import get_settings
@@ -180,18 +180,30 @@ async def execute_rag_ask(
         db.add(chat_session)
         db.flush()
     else:
+        last_created = db.scalar(
+            select(func.max(ChatMessage.created_at)).where(
+                ChatMessage.session_id == chat_session.id
+            )
+        )
+        if last_created is not None:
+            if last_created.tzinfo is None:
+                last_created = last_created.replace(tzinfo=timezone.utc)
+            if now <= last_created:
+                now = last_created + timedelta(microseconds=1)
         chat_session.updated_at = now
 
     user_message = ChatMessage(
         session_id=chat_session.id,
         role="user",
         content=cleaned_question,
+        created_at=now,
     )
     assistant_message = ChatMessage(
         session_id=chat_session.id,
         role="assistant",
         content=answer,
         citations=citations_data,
+        created_at=now + timedelta(microseconds=1),
     )
     db.add_all([user_message, assistant_message])
     db.commit()
